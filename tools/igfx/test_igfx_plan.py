@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Host tests for igfx_plan.py: no recorded machine needed, so they run anywhere with python3.
+
+The fixture is the EDID of the built-in eDP panel of a Lenovo ThinkBook 16 G6+ IMH (8086:7D55): a 2560x1600
+120 Hz panel whose base DTD is the 60 Hz mode and whose DisplayID type I timing (flagged preferred) is the
+120 Hz one Linux lights. It covers the path the recorded-machine check never sees without an upload: a
+high-refresh eDP panel whose preferred mode lives only in the DisplayID extension.
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import igfx_plan as P  # noqa: E402
+
+# base block: DTD 2560x1600@60.0 (276790 kHz, 2720x1696, hsync 2608..2640 +, vsync 1603..1609 -), 10 bpc
+# extension: DisplayID 1.3, type I timing 2560x1600@120.0 (553580 kHz), preferred
+EDID = bytes.fromhex(
+    "00ffffffffffff0009e5c10a00000000"
+    "271f0104b522157803f2f1a3544d9926"
+    "10515500000001010101010101010101"
+    "0101010101011f6c00a0a04060603020"
+    "360058d710000018000000fd003078cc"
+    "cc37010a202020202020000000fe0042"
+    "4f452043510a202020202020000000fe"
+    "004e4531363051444d2d4e59320a019b"
+    "70137900000301143dd80085ff099f00"
+    "2f001f003f065f000200050000000000"
+    "00000000000000000000000000000000"
+    "00000000000000000000000000000000"
+    "00000000000000000000000000000000"
+    "00000000000000000000000000000000"
+    "00000000000000000000000000000000"
+    "00000000000000000000000000002290"
+)
+
+
+
+def test_preferred_timing_is_the_displayid_120hz_mode():
+    t = P.preferred_timing(EDID)
+    assert t == {"pclk_khz": 553580, "hactive": 2560, "htotal": 2720, "hsync_start": 2608, "hsync_end": 2640,
+                 "vactive": 1600, "vtotal": 1696, "vsync_start": 1603, "vsync_end": 1609,
+                 "hsync_pos": 0, "vsync_pos": 0}, t
+    assert abs(t["pclk_khz"] * 1000 / (t["htotal"] * t["vtotal"]) - 120.0) < 0.01
+
+
+def test_panel_identity():
+    assert P.display_version(0x7D55) == 14
+    assert P.edid_bpp(EDID) == 30
+    assert P.edid_modes(EDID) == [(276790, 2560), (553580, 2560)]
+
+
+def test_plan_display14_vblank_is_one():
+    t = P.preferred_timing(EDID)
+    r = P.plan(t, 14)
+    assert r["HTOTAL"] == 0x0A9F09FF
+    assert r["HSYNC"] == 0x0A4F0A2F
+    assert r["VTOTAL"] == 0x069F063F
+    assert r["VBLANK"] == 0x069F0000          # vblank_start = 1 -> low half 0
+    assert r["VSYNC"] == 0x06480642
+    assert r["PIPESRC"] == 0x09FF063F         # width-1 high, height-1 low
+    assert r["PLANE_SIZE_1"] == 0x063F09FF    # height-1 high, width-1 low
+    assert r["PLANE_STRIDE_1"] == 0x0A0       # 2560*4 bytes / 64
+
+
+def test_plan_display12_vblank_starts_at_vactive():
+    r = P.plan(P.preferred_timing(EDID), 12)
+    assert r["VBLANK"] == 0x069F063F
+
+
+def test_link_plan_edp14_picks_rate_and_lanes_to_fit():
+    dpcd = {2: 4, 0x700: 0x03}
+    for i, r in enumerate((13500, 27000)):    # 2700 and 5400 Mbps, 200 kHz units
+        dpcd[0x10 + 2 * i] = r & 0xFF
+        dpcd[0x11 + 2 * i] = r >> 8
+    assert P.link_plan(dpcd, EDID) == (5400, 4)
+
+
+def test_link_plan_edp12_takes_max_rate_and_lanes():
+    dpcd = {2: 4, 0x700: 0x02, 0x10: 0x78, 0x11: 0x69}
+    assert P.link_plan(dpcd, EDID) == (5400, 4)
+
+
+def test_ddi_plan_10bpc():
+    t = P.preferred_timing(EDID)
+    r = P.ddi_plan(t, P.edid_bpp(EDID), 4)
+    assert r["TRANS_DDI_FUNC_CTL"] == (1 << 31 | 1 << 27 | 2 << 24 | 1 << 20 | 6), hex(r["TRANS_DDI_FUNC_CTL"])
+    assert r["DDI_BUF_CTL"] == 1 << 31 | 3 << 1
+
+
+if __name__ == "__main__":
+    fails = 0
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            try:
+                fn()
+                print("ok  " + name)
+            except Exception as e:  # noqa: BLE001
+                fails += 1
+                print("FAIL %s: %r" % (name, e))
+    print("%d failure(s)" % fails)
+    sys.exit(1 if fails else 0)
