@@ -31,6 +31,14 @@ def machines(folder):
             yield z, f, tr[0], edid[0], vbt[0] if vbt else None
 
 
+def stride_64b(plane_ctl, stride):
+    """A recorded PLANE_STRIDE in the plan's 64-byte units; tiled planes count tile widths (PLANE_CTL bits 12:10)."""
+    if stride is None or plane_ctl is None:
+        return stride
+    tile = {0: 64, 1: 512, 4: 128, 5: 128}.get((plane_ctl >> 10) & 7)
+    return stride if tile is None else stride * tile // 64
+
+
 def check(f, trace_name, edid_name, vbt_name=None):
     tmp = os.path.join(tempfile.mkdtemp(), "t.mmio.xz")
     with open(tmp, "wb") as out:
@@ -51,7 +59,7 @@ def check(f, trace_name, edid_name, vbt_name=None):
         if m and (m["hactive"], m["vactive"]) == ((want["HTOTAL"] & 0xFFFF) + 1, (want["VTOTAL"] & 0xFFFF) + 1):
             got = {k: last.get("%s_%s" % (k, t)) for k in ("HTOTAL", "HBLANK", "HSYNC", "VTOTAL", "VBLANK", "VSYNC", "PIPESRC")}
             got["PLANE_SIZE_1"] = last.get("PLANE_SIZE_1_%s" % t)
-            got["PLANE_STRIDE_1"] = last.get("PLANE_STRIDE_1_%s" % t)
+            got["PLANE_STRIDE_1"] = stride_64b(last.get("PLANE_CTL_1_%s" % t), last.get("PLANE_STRIDE_1_%s" % t))
             panel = P.vbt_panel(f.read(vbt_name), edid) if vbt_name else None
             if panel:
                 # panel power + backlight come from the VBT, not the EDID
