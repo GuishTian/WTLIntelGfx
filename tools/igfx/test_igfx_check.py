@@ -33,6 +33,7 @@ DEVICE = 0x7D55                     # MTL iGPU, display version 14
 BAR0 = 0xF0000000
 TRACE = "probe/trace/i915-0000_00_02.0.mmio.xz"
 EDID_MEMBER = "probe/gpu/drm/card0-eDP-1.edid"
+VBT_MEMBER = "probe/sys/kernel/debug/dri/0/i915_vbt.bin"
 
 # transcoder register offsets inside the pipe block; B repeats them one block (+0x1000) later, planes too
 TIMING = {"HTOTAL": 0x00, "HBLANK": 0x04, "HSYNC": 0x08, "VTOTAL": 0x0C, "VBLANK": 0x10, "VSYNC": 0x14, "PIPESRC": 0x1C}
@@ -147,6 +148,30 @@ def test_check_finds_the_registers_on_transcoder_b():
     with tempfile.TemporaryDirectory() as d:
         _upload(d, members={TRACE: _trace(_recorded("B")), EDID_MEMBER: EDID})
         assert _check(d) == ("B", {}, [])
+
+
+def test_check_skips_a_trace_that_is_not_xz():
+    with tempfile.TemporaryDirectory() as d:
+        _upload(d, members={TRACE: b"garbage", EDID_MEMBER: EDID})
+        assert _check(d) == ("bad-trace", None, None)
+
+
+def test_check_reports_a_trace_without_a_pcidev_header():
+    with tempfile.TemporaryDirectory() as d:
+        _upload(d, members={TRACE: lzma.compress(b"no device here\n"), EDID_MEMBER: EDID})
+        assert _check(d) == ("unknown-device", None, None)
+
+
+def test_check_skips_a_short_vbt():
+    with tempfile.TemporaryDirectory() as d:
+        _upload(d, members={TRACE: _trace(_recorded()), EDID_MEMBER: EDID, VBT_MEMBER: b"$VBT" + b"\0" * 20})
+        assert _check(d) == ("bad-vbt", None, None)
+
+
+def test_check_reports_a_short_edid_as_no_timing():
+    with tempfile.TemporaryDirectory() as d:
+        _upload(d, members={TRACE: _trace(_recorded()), EDID_MEMBER: EDID[:20]})
+        assert _check(d) == ("no-timing", None, None)
 
 
 if __name__ == "__main__":
