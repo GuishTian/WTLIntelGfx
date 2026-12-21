@@ -231,11 +231,11 @@ static int
 xg_probe(void)
 {
 	OSDictionary *d = OSDictionary::withCapacity(32);
+	if (!d)
+		return -12;
 	IOPCIDevice *gpu = xg_find_igpu(), *smb = xg_find_pci(0x8086, 0x0c, 0x05);
 	int rc = 1;
 
-	if (!d)
-		return -12;
 	if (!gpu) {
 		rc = -19;
 		goto out;
