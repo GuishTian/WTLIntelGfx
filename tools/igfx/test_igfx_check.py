@@ -27,6 +27,17 @@ def test_missing_plane_ctl_or_stride_passes_through():
     assert C.stride_64b(FOUR_TILED, None) is None
 
 
+def test_unknown_tiling_passes_through():
+    for bits in (2, 3, 6, 7):
+        assert C.stride_64b(bits << 10, 0x50) == 0x50
+
+
+def test_tile_width_scales_any_stride():
+    assert C.stride_64b(FOUR_TILED, 0x100) == 0x200
+    assert C.stride_64b(X_TILED, 0x10) == 0x80
+    assert C.stride_64b(LINEAR, 0x77) == 0x77
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):
