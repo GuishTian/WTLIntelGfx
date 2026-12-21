@@ -49,10 +49,13 @@ def preferred_timing(edid):
     preferred), drm_mode_sort's order - largest area, then highest clock; the base DTD wins a tie because it is listed
     first. Measured on 21 recorded laptops: high-refresh eDP panels flag a DisplayID mode with the DTD's totals and a
     faster clock, and its sync polarity is the one Linux programs."""
+    nblocks = len(edid) // 128
+    if not nblocks:
+        raise ValueError("EDID too short: no complete 128-byte base block (%d bytes)" % len(edid))
     cands = []
     if edid[54] | edid[55]:
         cands.append(_dtd(edid[54:72]))
-    for blk in range(1, len(edid) // 128):
+    for blk in range(1, nblocks):
         b = edid[blk * 128:(blk + 1) * 128]
         if b[0] != 0x70:
             continue
@@ -133,8 +136,11 @@ DP_EDP_14 = 0x03
 def edid_modes(edid):
     """(pixel clock kHz, hactive) for every timing the panel lists: base DTDs, CTA DTDs, DisplayID type I (10 kHz) and
     type VII (1 kHz) timings. eDP high-refresh modes usually live only in the DisplayID extension."""
+    nblocks = len(edid) // 128
+    if not nblocks:
+        raise ValueError("EDID too short: no complete 128-byte base block (%d bytes)" % len(edid))
     out = []
-    for blk in range(len(edid) // 128):
+    for blk in range(nblocks):
         b = edid[blk * 128:(blk + 1) * 128]
         offs = [54, 72, 90, 108] if blk == 0 else (list(range(b[2], 110, 18)) if b[0] == 0x02 and b[2] >= 4 else [])
         for o in offs:
@@ -155,6 +161,8 @@ def edid_modes(edid):
 
 def edid_bpp(edid):
     """EDID 1.4 digital bit depth x3, else 24 (Linux uses display_info.bpc; 0 = undefined -> 8 bpc here)."""
+    if len(edid) < 128:
+        raise ValueError("EDID too short: no complete 128-byte base block (%d bytes)" % len(edid))
     if edid[18:20] >= b"\x01\x04" and edid[20] & 0x80:
         bpc = {1: 6, 2: 8, 3: 10, 4: 12, 5: 14, 6: 16}.get((edid[20] >> 4) & 7)
         if bpc:
