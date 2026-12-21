@@ -33,6 +33,20 @@ EDID = bytes.fromhex(
     "00000000000000000000000000002290"
 )
 
+# issue #21: the reporter's 2880x1800 eDP panel EDID (256 bytes on the machine; only the first block was pasted).
+# DTD0 is 2880x1800@60.001: pixel clock bytes 54-55 = 17 88 = 34839 in 10 kHz units -> 348390 kHz,
+# horizontal 2880 active + 160 blanking = 3040 total, vertical 1800 active + 110 blanking = 1910 total.
+# The issue questioned this arithmetic (a binary printed 34839000 Hz), so freeze it here.
+EDID_ISSUE_21 = bytes.fromhex(
+    "00ffffffffffff000e77311400000000"
+    "00210104b51e1378032f55a6544c9b24"
+    "0d505400000001010101010101010101"
+    "010101010101178840a0b0086e703020"
+    "36002dbc10000018000000fd001e78e6"
+    "e646010a202020202020000000fe0043"
+    "534f542054330a2020202020000000fc"
+    "004d4e453030375a41332d320a2001fc"
+)
 
 
 def test_preferred_timing_is_the_displayid_120hz_mode():
@@ -47,6 +61,17 @@ def test_panel_identity():
     assert P.display_version(0x7D55) == 14
     assert P.edid_bpp(EDID) == 30
     assert P.edid_modes(EDID) == [(276790, 2560), (553580, 2560)]
+
+
+def test_issue21_edid_dtd_is_348_39mhz_2880x1800():
+    t = P._dtd(EDID_ISSUE_21[54:72])
+    assert t["pclk_khz"] == 348390          # 34839 * 10; a *1000 unit would give 34839000
+    assert t["hactive"] == 2880 and t["htotal"] == 3040
+    assert t["vactive"] == 1800 and t["vtotal"] == 1910
+    assert round(t["pclk_khz"] * 1000 / (t["htotal"] * t["vtotal"]), 3) == 60.001
+    r = P.plan(t, 14)
+    assert r["HTOTAL"] == 0x0BDF0B3F        # pack(2880, 3040)
+    assert r["VTOTAL"] == 0x07750707        # pack(1800, 1910)
 
 
 def test_plan_display14_vblank_is_one():
