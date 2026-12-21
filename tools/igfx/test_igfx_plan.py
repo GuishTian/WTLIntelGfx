@@ -112,6 +112,45 @@ def test_ddi_plan_10bpc():
     assert r["DDI_BUF_CTL"] == 1 << 31 | 3 << 1
 
 
+def test_dpll_plan_24mhz_reference():
+    # COMBO_PLL[24000][5400] = (dco 0x151, frac 0x4000, pdiv 2, kdiv 1, qmode 0, qratio 0):
+    #   cfgcr0 = frac << 10 | dco  = 0x4000 << 10 | 0x151 = 0x1000000 | 0x151 = 0x1000151
+    #   cfgcr1 = qratio << 10 | qmode << 9 | kdiv << 6 | pdiv << 2 = 1 << 6 | 2 << 2 = 0x48
+    assert P.dpll_plan(5400, 24000, 12) == {"DPLL_CFGCR0": 0x1000151, "DPLL_CFGCR1": 0x48}
+
+
+def test_dpll_plan_19_2mhz_reference():
+    # COMBO_PLL[19200][2700] = (dco 0x1A5, frac 0x7000, pdiv 2, kdiv 2, qmode 0, qratio 0):
+    #   cfgcr0 = 0x7000 << 10 | 0x1A5 = 0x1C00000 | 0x1A5 = 0x1C001A5
+    #   cfgcr1 = 2 << 6 | 2 << 2 = 0x80 | 0x8 = 0x88
+    assert P.dpll_plan(2700, 19200, 12) == {"DPLL_CFGCR0": 0x1C001A5, "DPLL_CFGCR1": 0x88}
+
+
+def test_dpll_plan_38_4mhz_halves_the_fraction():
+    # 38.4 MHz uses the 19.2 MHz table: COMBO_PLL[19200][5400] = (0x1A5, 0x7000, 2, 1, 0, 0), and display 12+ halves
+    # the DCO fraction (ehl_combo_pll_div_frac_wa_needed): (0x7000 + 1) // 2 = 0x3800, so cfgcr0 = 0x3800 << 10 | 0x1A5
+    # = 0xE00000 | 0x1A5 = 0xE001A5. cfgcr1 is unchanged (kdiv 1, pdiv 2 -> 0x48); the 24 MHz path keeps 0x1000151.
+    r = P.dpll_plan(5400, 38400, 12)
+    assert r["DPLL_CFGCR0"] == 0xE001A5
+    assert r["DPLL_CFGCR1"] == 0x48
+    assert r["DPLL_CFGCR0"] != P.dpll_plan(5400, 24000, 12)["DPLL_CFGCR0"]
+
+
+def test_dpll_plan_pre_tgl_sets_central_freq_bits():
+    # display < 12 (ICL) ORs DPLL_CFGCR1_CENTRAL_FREQ_8400 = 3 into cfgcr1: 0x48 | 3 = 0x4B; display 12 leaves 0x48.
+    assert P.dpll_plan(5400, 24000, 11)["DPLL_CFGCR1"] == 0x4B
+    assert P.dpll_plan(5400, 24000, 12)["DPLL_CFGCR1"] == 0x48
+
+
+def test_dpll_plan_unknown_rate_raises_keyerror():
+    try:
+        P.dpll_plan(1000, 24000, 12)
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("rate 1000 is not in COMBO_PLL")
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):
