@@ -70,6 +70,20 @@ def test_valid_trace_still_decodes_registers():
     assert seq == [("HTOTAL_A", 0x08981897), ("VTOTAL_A", 0x07060679)]
 
 
+def test_sink_rate_table_without_the_low_byte():
+    # DPCD 0x11 answered but 0x10 did not: the low byte is 0, not a None the table cannot OR
+    assert X.sink_rate_table({0x11: 0x55}) == [(0x55 << 8) * 200 // 1000]
+
+
+def test_out_of_range_aux_data_word_is_ignored():
+    # 0x100000000 does not fit the 32-bit AUX data register; it is skipped instead of overflowing _bytes()
+    trace, aux = _decode([PCIDEV,
+                          "W 4 0 1 f0064014 100000000 0 1",
+                          "W 4 0 1 f0064010 80300000 0 1"])   # CTL: busy, size 3
+    assert trace == (BAR0, {"_DEVICE": DEVICE}, [])
+    assert aux == EMPTY_AUX
+
+
 def test_valid_aux_trace_still_decodes_refclk_and_dpcd_read():
     _, aux = _decode([PCIDEV,
                       "R 4 0 1 f0051004 40000000 0 1",       # DSSM: refclk strap 2 -> 38400 kHz

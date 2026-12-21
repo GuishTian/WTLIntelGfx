@@ -46,6 +46,8 @@ def decode(path):
                 refclk = REFCLK_KHZ.get(val >> 29)
             if not (AUX_CTL <= off < AUX_DATA + 20):
                 continue
+            if not 0 <= val <= 0xFFFFFFFF:      # a word wider than the register would overflow _bytes()
+                continue
             if p[0] == "W" and off >= AUX_DATA:
                 data[(off - AUX_DATA) // 4] = val
             elif p[0] == "W" and off == AUX_CTL and val >> 31:
@@ -98,7 +100,7 @@ def sink_rate_table(reads):
         lo = reads.get(0x10 + 2 * i)
         if not lo and not reads.get(0x11 + 2 * i):
             break
-        out.append((lo | reads.get(0x11 + 2 * i, 0) << 8) * 200 // 1000)
+        out.append(((lo or 0) | reads.get(0x11 + 2 * i, 0) << 8) * 200 // 1000)
     return out
 
 
