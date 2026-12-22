@@ -156,10 +156,38 @@ impl Ctx {
         Ok((var, image_ty))
     }
 
-    pub(super) fn const_zero(&mut self, ty: Word, _defs: &HashMap<Word, Instruction>) -> Word {
+    pub(super) fn const_zero(&mut self, ty: Word, defs: &HashMap<Word, Instruction>) -> Word {
+        // An unmodeled 64-bit kernel argument is an address. One typed null per type keeps the
+        // nullness guard and the dereference on the same id: an OpUndef may take a different
+        // value at every use. Other unmodeled values stay opaque, because a concrete zero lets
+        // the later passes fold branches and merges the shader still needs.
+        let is_address = defs.get(&ty).is_some_and(|instruction| {
+            instruction.class.opcode == Op::TypeInt
+                && matches!(instruction.operands.first(), Some(Operand::LiteralBit32(64)))
+        });
+        if !is_address {
+            let id = self.module.fresh_id();
+            self.new_globals
+                .push(Instruction::new(Op::Undef, Some(ty), Some(id), vec![]));
+            return id;
+        }
+        let existing = self
+            .new_globals
+            .iter()
+            .find(|instruction| {
+                instruction.class.opcode == Op::ConstantNull && instruction.result_type == Some(ty)
+            })
+            .and_then(|instruction| instruction.result_id);
+        if let Some(id) = existing {
+            return id;
+        }
         let id = self.module.fresh_id();
-        self.new_globals
-            .push(Instruction::new(Op::Undef, Some(ty), Some(id), vec![]));
+        self.new_globals.push(Instruction::new(
+            Op::ConstantNull,
+            Some(ty),
+            Some(id),
+            vec![],
+        ));
         id
     }
 
