@@ -1596,6 +1596,77 @@ xg_vm_vunmap(void *va)
 }
 
 /* stage 1 runs this before any GPU work: 0, or the negative step that failed (no panic) */
+/*
+ * The holeprobe case: one mapping over three non-adjacent runs of 3, 1 and 5 pages, every page entered and
+ * wired, then unmapped. xg_vm_vmap_pa already takes a PA list, so the runs only have to be physically
+ * non-adjacent for the mapping to be a mixed multi-segment descriptor. If no such runs can be had after
+ * 8 attempts the test is skipped with a loud warning and 0: that is allocation luck, not a mapping
+ * failure, and it must not stop the driver loading. Fatal codes: -7 no VA, -8 a page did not read
+ * back, -9 vunmap failed.
+ */
+static int
+xg_vm_vmap_selftest_runs(void)
+{
+	static const int runs[3] = { 3, 1, 5 };
+	unsigned long long pa[9];
+	void *mem[3] = { NULL, NULL, NULL };
+	volatile uint32_t *va;
+	unsigned int entered = 0;
+	int attempt, r, i, off, rc = 0;
+
+	for (attempt = 0; attempt < 8; attempt++) {
+		int adjacent = 0;
+		off = 0;
+		for (r = 0; r < 3; r++) {
+			mem[r] = contigmalloc((size_t)runs[r] * PAGE_SIZE, M_XGVM, M_WAITOK | M_ZERO,
+			    0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
+			if (mem[r] == NULL)
+				break;
+			for (i = 0; i < runs[r]; i++)
+				pa[off + i] = pmap_kextract((vm_offset_t)mem[r] + ptoa(i));
+			if (r > 0 && pa[off - 1] + PAGE_SIZE == pa[off])
+				adjacent = 1;
+			off += runs[r];
+		}
+		if (r == 3 && !adjacent)
+			break;
+		for (r = 0; r < 3; r++)
+			if (mem[r] != NULL) {
+				contigfree(mem[r], (size_t)runs[r] * PAGE_SIZE, M_XGVM);
+				mem[r] = NULL;
+			}
+	}
+	if (attempt == 8) {
+		printf("xegfx: vm: WARNING: vmap runs selftest did NOT run - no three non-adjacent runs "
+		    "after 8 attempts\n");
+		return (0);
+	}
+	va = xg_vm_vmap_pa(pa, 9, VM_MEMATTR_WRITE_BACK);
+	if (va == NULL)
+		rc = -7;
+	else {
+		for (i = 0; i < 9; i++) {
+			va[ptoa(i) / 4] = 0x58671000u + i;
+			entered |= 1u << i;
+		}
+		off = 0;
+		for (r = 0; r < 3; r++) {
+			volatile uint32_t *m = mem[r];
+			for (i = 0; i < runs[r]; i++)
+				if (m[ptoa(i) / 4] != 0x58671000u + off + i)
+					entered &= ~(1u << (off + i));
+			off += runs[r];
+		}
+		if (entered != 0x1ff)
+			rc = -8;
+		if (xg_vm_vunmap((void *)(uintptr_t)va) != 0)
+			rc = rc ? rc : -9;
+	}
+	for (r = 0; r < 3; r++)
+		contigfree(mem[r], (size_t)runs[r] * PAGE_SIZE, M_XGVM);
+	return (rc);
+}
+
 int
 xg_vm_vmap_selftest(void)
 {
@@ -1621,6 +1692,7 @@ xg_vm_vmap_selftest(void)
 			rc = rc ? rc : -5;
 	}
 	contigfree((void *)(uintptr_t)a, 2 * PAGE_SIZE, M_XGVM);
+	rc = rc ? rc : xg_vm_vmap_selftest_runs();
 	printf("xegfx: vm: vmap selftest %d\n", rc);
 	return (rc);
 }
