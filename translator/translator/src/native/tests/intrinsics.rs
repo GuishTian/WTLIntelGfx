@@ -406,7 +406,8 @@ declare i16 @air.pack.unorm.rgb565.v3f16(<3 x half>)
     assert_eq!(asm.matches(" FClamp ").count(), 0, "{asm}");
     assert_eq!(asm.matches(" RoundEven ").count(), 3, "{asm}");
     assert_eq!(asm.matches(" Round ").count(), 0, "{asm}");
-    assert_eq!(asm.matches("OpIsNan").count(), 0, "{asm}");
+    // OpConvertFToU is undefined for NaN and NClamp may return it, so the lowering guards each conversion
+    assert_eq!(asm.matches("OpIsNan").count(), 3, "{asm}");
     assert_eq!(asm.matches("OpShiftLeftLogical").count(), 2, "{asm}");
     assert!(asm.contains("OpUConvert"), "{asm}");
     if std::process::Command::new("spirv-val")
@@ -452,7 +453,8 @@ declare i32 @air.pack.unorm.rgb10a2.v4f32(<4 x float>)
     assert_eq!(asm.matches(" FClamp ").count(), 0, "{asm}");
     assert_eq!(asm.matches(" Fma ").count(), 4, "{asm}");
     assert_eq!(asm.matches(" Floor ").count(), 4, "{asm}");
-    assert_eq!(asm.matches("OpIsNan").count(), 0, "{asm}");
+    // OpConvertFToU is undefined for NaN and NClamp may return it, so the lowering guards each conversion
+    assert_eq!(asm.matches("OpIsNan").count(), 4, "{asm}");
     assert_eq!(asm.matches("OpShiftLeftLogical").count(), 3, "{asm}");
 
     let module = load_bytes(&spv).expect("load native spv");
