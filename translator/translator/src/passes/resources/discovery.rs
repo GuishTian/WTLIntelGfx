@@ -741,7 +741,7 @@ fn texture_arg_storage(name: &str) -> Option<(Dim, bool, ImageFormat, ImageComp)
 
 fn is_unknown_element(name: &str) -> bool {
     name.split_once('<')
-        .and_then(|(_, rest)| rest.split(|c: char| c == ',' || c == '>').next())
+        .and_then(|(_, rest)| rest.split([',', '>']).next())
         .is_some_and(|elem| elem.trim() == "unknown")
 }
 

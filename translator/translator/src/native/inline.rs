@@ -2696,7 +2696,7 @@ fn param_is_pointer(header: &str, name: &str) -> bool {
     let Some(open) = header.find('(') else { return false };
     let params = &header[open + 1..];
     for piece in split_top_level_commas(params) {
-        let piece = piece.trim().trim_end_matches(|c| c == ')' || c == '{').trim();
+        let piece = piece.trim().trim_end_matches([')', '{']).trim();
         if piece.split_whitespace().last() == Some(name) {
             return piece.starts_with("ptr");
         }
