@@ -2775,7 +2775,9 @@ static void nvmtl_heap_drop_kind(uint8_t kind, uint32_t slot)
     if (kind == NVMTL_BL_SAMPLED_IMAGE) { nvmtl_vk_bindless_drop(slot); return; }
     nvmtl_heap_space *sp = &g_heap_space[nvmtl_bl_binding(kind)];
     if (!slot || !sp->cap || slot >= sp->cap) return;
-    void *dummy = kind == NVMTL_BL_STORAGE_IMAGE ? g_dummyStex.view : NULL;
+    // the dummy must be valid for the binding's descriptor type, or the recycled slot keeps naming the old object
+    void *dummy = kind == NVMTL_BL_STORAGE_IMAGE ? g_dummyStex.view
+                : (kind == NVMTL_BL_UNIFORM_TEXEL || kind == NVMTL_BL_STORAGE_TEXEL) ? g_dummyTexView : NULL;
     pthread_mutex_lock(&g_heap_lock);
     nvmtl_heap_write_kind_locked(slot, kind, dummy);
     sp->fifo[(sp->head + sp->n) % sp->cap] = slot; sp->n++;
@@ -7290,12 +7292,24 @@ int nvmtl_vk_texel_view_create(nvk_buffer *b, size_t offset, size_t range, uint3
 }
 void nvmtl_vk_texel_view_destroy(void *alias, void *view)
 {
+    // the heap map holds this handle for both texel kinds: forget them while the view is still alive, so the
+    // recycled slots are rewritten with the dummy instead of keeping a destroyed VkBufferView
+    if (view) {
+        nvmtl_bl_forget((struct nvmtl_slot_key){ NVMTL_BL_UNIFORM_TEXEL, view });
+        nvmtl_bl_forget((struct nvmtl_slot_key){ NVMTL_BL_STORAGE_TEXEL, view });
+    }
     if (view && pvkDestroyBufferView) pvkDestroyBufferView(g_dev, (VkBufferView)view, NULL);
     if (alias) pvkDestroyBuffer(g_dev, (VkBuffer)alias, NULL);
 }
 int nvmtl_vk_bind_texel_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view, int storage)
 {
     if (index >= NVMTL_NTEX) { nvlog("bind texel view: index %u is outside [0,%d)", index, NVMTL_NTEX); return -1; }
+    if (view && g_heapSet) {
+        // register the view in heap binding 3 (and 4 when the same view is also bound as a storage texel buffer);
+        // a per-kind space keeps the slot inside that binding's real count, and the direct bind below stays
+        if (!nvmtl_bl_slot_kind(view, NVMTL_BL_UNIFORM_TEXEL)) { static int said; if (!said++) nvlog("vk: no uniform-texel heap slot left - a bindless texel read of this view reads the heap's dummy"); }
+        if (storage && index < NVMTL_NSTEX && !nvmtl_bl_slot_kind(view, NVMTL_BL_STORAGE_TEXEL)) { static int said; if (!said++) nvlog("vk: no storage-texel heap slot left - a bindless texel write to this view reads the heap's dummy"); }
+    }
     int rc = nvmtl_bind_slot(c, set, NVMTL_NBUF + index, NVMTL_SLOT_TEXBUF, view, 0);
     if (index < NVMTL_NSTEX) nvmtl_bind_slot(c, set, NVMTL_STEX_BASE + index, storage && view ? NVMTL_SLOT_TEXBUF : NVMTL_SLOT_NONE, storage ? view : NULL, 0);
     return rc;
