@@ -25,19 +25,28 @@ def decode(path):
     bar0 = None
     data, cur, done = {}, None, []
     refclk = None
+    # Malformed trace lines are skipped, never fatal; a file that is not xz still raises lzma.LZMAError.
     with lzma.open(path, "rt", errors="replace") as fh:
         for line in fh:
             if bar0 is None:
-                if line.startswith("PCIDEV ") and line.rstrip().endswith(("i915", "xe")) and line.split()[2].startswith("8086"):
+                p = line.split()
+                if line.startswith("PCIDEV ") and len(p) >= 5 and p[2].startswith("8086") and line.rstrip().endswith(("i915", "xe")):
                     bar0 = T.bar0_of(line)
                 continue
             if line[:2] not in ("R ", "W "):
                 continue
             p = line.split()
-            off, val = int(p[4], 16) - bar0, int(p[5], 16)
+            if len(p) < 6:
+                continue
+            try:
+                off, val = int(p[4], 16) - bar0, int(p[5], 16)
+            except ValueError:
+                continue
             if off == DSSM and p[0] == "R" and refclk is None:
                 refclk = REFCLK_KHZ.get(val >> 29)
             if not (AUX_CTL <= off < AUX_DATA + 20):
+                continue
+            if not 0 <= val <= 0xFFFFFFFF:      # a word wider than the register would overflow _bytes()
                 continue
             if p[0] == "W" and off >= AUX_DATA:
                 data[(off - AUX_DATA) // 4] = val
@@ -91,7 +100,7 @@ def sink_rate_table(reads):
         lo = reads.get(0x10 + 2 * i)
         if not lo and not reads.get(0x11 + 2 * i):
             break
-        out.append((lo | reads.get(0x11 + 2 * i, 0) << 8) * 200 // 1000)
+        out.append(((lo or 0) | reads.get(0x11 + 2 * i, 0) << 8) * 200 // 1000)
     return out
 
 
