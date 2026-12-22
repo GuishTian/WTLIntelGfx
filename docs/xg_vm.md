@@ -65,5 +65,5 @@ User page holds (userptr) need `IOMemoryDescriptor::withAddressRange(addr, len, 
 - A thread sleeping on the busy lock of a page that gets freed wakes up on freed memory if its run is destroyed at the same time. FreeBSD avoids this with a permanent page array; here it relies on callers holding a reference, as FreeBSD's comments already require.
 - `pmap_invalidate_cache` runs `wbinvd` on the current CPU only (`mp_rendezvous` is not in the SDK). drm reaches it only on CPUs without clflush.
 - `copyin_nofault` / `copyout_nofault` copy with XNU's faulting copyin unless the thread is in a critical section, where they return EFAULT.
-- `uma_zcache_create` is not implemented: cache zones need `uma_zalloc` to call the import function, which `xg_mem.c` zones do not do. Only LinuxKPI's `dma_pool` uses it.
+- `uma_zcache_create` is not implemented: cache zones need `uma_zalloc` to call the import function, which `xg_mem.c` zones do not do. There is no in-tree caller; FreeBSD LinuxKPI's `dma_pool` is the only known user, and it is not imported here.
 - `vm_free_count` reports half of RAM minus what the shim holds; XNU's free count is not in the KPI.

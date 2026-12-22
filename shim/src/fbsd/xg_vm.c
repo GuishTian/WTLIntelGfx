@@ -182,6 +182,14 @@ vm_radix_node_free(struct pctrie *ptree, void *node)
 static void
 xg_vm_object_init(vm_object_t obj, objtype_t type, vm_pindex_t size)
 {
+	/*
+	 * No swap pager exists here: pagertab is all-NULL, so vm_pager_page_unswapped is a
+	 * no-op and any swap object would silently skip freeing its swap space. Objects in
+	 * this shim are backed by IOKit memory, so an OBJT_SWAP object is a bug, not a case
+	 * to support.
+	 */
+	KASSERT(type != OBJT_SWAP,
+	    ("xg_vm: OBJT_SWAP object; pagertab has no swap pager, so swap space would leak"));
 	rw_init(&obj->lock, "vmobject");
 	vm_radix_init(&obj->rtree);
 	LIST_INIT(&obj->shadow_head);
