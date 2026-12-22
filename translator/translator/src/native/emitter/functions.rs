@@ -971,13 +971,12 @@ impl Emitter {
                     if !skip_source_cfg_construction
                         && crate::env_vars::why()
                         && construct_tree_plan.is_none()
+                        && candidate.len() <= crate::native::cfg::CROSS_ARM_EDGE_MAX_BLOCKS
                     {
-                        if candidate.len() <= crate::native::cfg::CROSS_ARM_EDGE_MAX_BLOCKS {
-                            for witness in
-                                crate::native::cfg::construct_tree_gate_witness_lines(&candidate)
-                            {
-                                eprintln!("WHY-CONSTRUCT-TREE {witness}");
-                            }
+                        for witness in
+                            crate::native::cfg::construct_tree_gate_witness_lines(&candidate)
+                        {
+                            eprintln!("WHY-CONSTRUCT-TREE {witness}");
                         }
                     }
                 }
