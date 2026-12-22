@@ -2186,7 +2186,7 @@ static int nvmtl_spirv_bmask(const void *p, size_t n, uint64_t out[4])
     return ok;
 }
 enum { NVMTL_SLOT_NONE = 0, NVMTL_SLOT_BUF, NVMTL_SLOT_TEX, NVMTL_SLOT_SAMP, NVMTL_SLOT_TEXBUF  };
-typedef struct { uint8_t kind; void *h; size_t off; size_t size; uint64_t address; } nvmtl_slot;
+typedef struct { uint8_t kind; uint32_t general; void *h; size_t off; size_t size; uint64_t address; } nvmtl_slot;
 // Every handle a slot holds is an NVK object pointer (VkBuffer, VkImageView, VkSampler, VkBufferView), and NVK reads
 // through each one in vkUpdateDescriptorSets. A value that is not an 8-byte-aligned user address cannot be a live
 // object, and NVK faults on it: WindowServer died a few seconds after each start on RTX 3060 machines with a buffer
@@ -3063,7 +3063,7 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
             // A texture slot whose sampled view could not be built is recorded with a null handle. The descriptor
             // written for it is the dummy image, never the null handle: a null view reads as zero in NVK, and a
             // debug NVK asserts on any handle that is not a live image view.
-            if (sl && sl->kind == NVMTL_SLOT_TEX && sl->h) { ii[i] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, (VkImageView)sl->h, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }; pi = &ii[i]; }
+            if (sl && sl->kind == NVMTL_SLOT_TEX && sl->h) { ii[i] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, (VkImageView)sl->h, sl->general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }; pi = &ii[i]; }
             else {
                 if (sl && sl->kind == NVMTL_SLOT_TEX) { static int said; if (!said++) nvlog("vk: texture slot %u is bound to a texture with no sampled view - the dummy image is bound instead (said once)", i - NVMTL_NBUF); }
                 pi = &dummyI;
@@ -5179,6 +5179,12 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
       } }
     pvkCmdBeginRenderPass(c->cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     c->in_rp = 1; c->self_tex = 0;
+    /* the attachments of this pass, so a layout barrier recorded between draws never targets one */
+    c->nrp_att = 0;
+    for (uint32_t i = 0; i < ncol; i++) if (cf[i] && ps->col[i]) c->rp_att[c->nrp_att++] = ps->col[i];
+    if (p->has_depth && ps->ds) c->rp_att[c->nrp_att++] = ps->ds;
+    for (uint32_t i = 0; p->samples > 1 && i < ncol; i++) if (cf[i] && (prm & (1u << i)) && ps->res[i]) c->rp_att[c->nrp_att++] = ps->res[i];
+    if (dres && ps->dres) c->rp_att[c->nrp_att++] = ps->dres;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) c->fetchview[i] = (i < ncol && cf[i]) ? ps->colview[i] : NULL;
     if (p->pipe) nvmtl_vk_cmd_bind_pipeline(c, p);
     VkViewport vp = { 0, (float)ps->h, (float)ps->w, -(float)ps->h, 0, 1 }; VkRect2D sc = { { 0, 0 }, { ps->w, ps->h } };
@@ -5801,7 +5807,7 @@ int nvmtl_pt_armed(void)
     return g_pt_left > 0;
 }
 void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c) {
-    pvkCmdEndRenderPass(c->cb); c->in_rp = 0;
+    pvkCmdEndRenderPass(c->cb); c->in_rp = 0; c->nrp_att = 0;
     if (c->pt_open && c->pt_pool) { pvkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)c->pt_pool, 2 * c->pt_n + 1); c->pt_n++; c->pt_open = 0; g_pt_left--; }
     (void)nvmtl_counter_flush(c); }
 
@@ -6716,6 +6722,29 @@ int nvmtl_vk_cmd_prepare_sampled_image(nvk_cmdbuf *c, nvk_image *img, int storag
                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     return 0;
 }
+static int nvmtl_pass_attachment(const nvk_cmdbuf *c, const nvk_image *img)
+{
+    for (unsigned i = 0; i < c->nrp_att; i++) if (c->rp_att[i] == (const void *)img) return 1;
+    return 0;
+}
+// The layout img's descriptors will name: GENERAL for a storage image, SHADER_READ_ONLY otherwise. The compute path
+// uses prepare_sampled_image, which refuses inside a pass; a render-stage storage bind happens inside one, and its
+// descriptor at the snapshot is always written with GENERAL while the image is SHADER_READ_ONLY after upload. An
+// attachment's layout belongs to the pass (barriering it is invalid), but a non-attachment image may be barriered
+// between draws, so vkCmdPipelineBarrier is legal here.
+int nvmtl_vk_cmd_prepare_image(nvk_cmdbuf *c, nvk_image *img, int storage)
+{
+    if (!c || !img) return -1;
+    const VkImageLayout to = storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if ((VkImageLayout)img->layout == to) return 0;
+    if (c->in_rp && nvmtl_pass_attachment(c, img)) return -1;
+    if (g_sample_locations && img->samples > 1 && (nvmtl_barrier_aspect(img) & VK_IMAGE_ASPECT_DEPTH_BIT))
+        nvmtl_private_depth_layout(c, img, to);
+    else img_to(c, img, to, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    return 0;
+}
 
 // Asynchronous texture upload (NVMTL_ASYNC_TEX_UPLOAD, default OFF). replaceRegion otherwise submits a copy
 // and drains the GPU before returning, so a GL app that uploads many textures per frame stalls once per
@@ -7188,14 +7217,33 @@ static void nvmtl_spirv_texel_mask(const void *p, size_t n, uint64_t out[4])
     free(kind);
 }
 
-int nvmtl_vk_bind_texture_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view)
+// general: the image behind this sampled view is in VK_IMAGE_LAYOUT_GENERAL (a storage texture), so the sampled
+// descriptor must name GENERAL too: one image cannot be in two layouts for the same set.
+static int nvmtl_bind_tex_slot(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view, int general)
 {
-    if (index >= NVMTL_NTEX) { nvlog("bind texture view: index %u is outside [0,%d)", index, NVMTL_NTEX); return -1; }
     const nvmtl_slot *was = (c->table && set < 2) ? &((nvmtl_bindtable *)c->table)->s[set][NVMTL_NBUF + index] : NULL;
     const int same = was && was->kind == NVMTL_SLOT_TEX && was->h == view;
     int r = nvmtl_bind_slot(c, set, NVMTL_NBUF + index, NVMTL_SLOT_TEX, view, 0);
-    if (!r && !same && c->table && set < 2) { extern uint32_t nvmtl_bl_slot(void *); ((nvmtl_bindtable *)c->table)->s[set][NVMTL_NBUF + index].size = view ? nvmtl_bl_slot(view) : 0; }
+    if (!r && c->table && set < 2) {
+        nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
+        nvmtl_slot *sl = &t->s[set][NVMTL_NBUF + index];
+        if (!same) { extern uint32_t nvmtl_bl_slot(void *); sl->size = view ? nvmtl_bl_slot(view) : 0; }
+        if (sl->general != (uint32_t)general) {
+            sl->general = (uint32_t)general; t->dirty[set] = 1;
+            t->chg[set][(NVMTL_NBUF + index) >> 6] |= 1ull << ((NVMTL_NBUF + index) & 63);
+        }
+    }
     return r;
+}
+int nvmtl_vk_bind_texture_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view)
+{
+    if (index >= NVMTL_NTEX) { nvlog("bind texture view: index %u is outside [0,%d)", index, NVMTL_NTEX); return -1; }
+    return nvmtl_bind_tex_slot(c, set, index, view, 0);
+}
+int nvmtl_vk_bind_texture_view_general(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view)
+{
+    if (index >= NVMTL_NTEX) { nvlog("bind texture view: index %u is outside [0,%d)", index, NVMTL_NTEX); return -1; }
+    return nvmtl_bind_tex_slot(c, set, index, view, 1);
 }
 int nvmtl_vk_bind_storage_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view)
 {
