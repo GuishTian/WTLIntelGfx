@@ -119,7 +119,7 @@ def panel_plan(p, display_version):
     """Panel power + backlight registers. Backlight on/off delays are done in software, so their fields hold 1."""
     regs = {"PP_ON_DELAYS": p["t1_t3"] << 16 | 1,
             "PP_OFF_DELAYS": p["t10"] << 16 | 1,
-            "PP_CYCLE": p["t11_t12"] // 1000 + 1}      # PP_CONTROL bits 8:4, in 100 ms units, rounded up past the delay
+            "PP_CYCLE": (p["t11_t12"] + 999) // 1000 + 1}  # PP_CONTROL bits 8:4, in 100 ms units, rounded up past the delay
     if p["pwm_hz"]:
         regs["BLC_PWM_PCH_CTL2"] = round(rawclk_hz(display_version) / p["pwm_hz"])
     return regs
