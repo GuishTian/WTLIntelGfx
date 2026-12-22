@@ -1111,16 +1111,41 @@ entry:
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let (spv, reflection) = crate::translate_sanitized_native_reflected(
+        ll,
+        Stage::Kernel,
+        &tmp,
+        passes::TransformOptions::default(),
+    )
+    .expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
+    // The metadata location indices are the reflected ABI bindings.
+    let texture = reflection
+        .binding_at(crate::reflect::ResourceKind::Texture, 5)
+        .and_then(|resource| resource.descriptor)
+        .expect("texture descriptor");
+    assert_eq!((texture.set, texture.binding), (0, 37));
+    let sampler = reflection
+        .binding_at(crate::reflect::ResourceKind::Sampler, 2)
+        .and_then(|resource| resource.descriptor)
+        .expect("sampler descriptor");
+    assert_eq!((sampler.set, sampler.binding), (0, 162));
     assert!(
         asm.lines()
             .any(|line| line.contains("OpTypeImage") && line.contains(" 2D ")),
         "{asm}"
     );
     assert!(asm.contains("OpTypeSampler"), "{asm}");
-    assert!(asm.contains("Binding 37"), "{asm}");
+    // The sampler is a direct descriptor; the texture is served from the runtime bindless heap.
     assert!(asm.contains("Binding 162"), "{asm}");
+    assert!(asm.contains("OpTypeRuntimeArray"), "{asm}");
+    assert!(
+        asm.contains("DescriptorSet 2") && asm.contains("Binding 0"),
+        "{asm}"
+    );
+    reflection
+        .validate_descriptor_abi()
+        .expect("reflection descriptor ABI");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -1223,8 +1248,30 @@ entry:
             .expect("reflected descriptor");
         assert_eq!(reflected.set, 0);
         assert_eq!(reflected.binding, binding);
-        assert!(asm.contains(&format!("Binding {binding}")), "{asm}");
+        // The ABI band must still cover the index. Samplers are direct descriptors; textures are
+        // served from the runtime heap, so only their reflected band membership is visible there.
+        match kind {
+            crate::reflect::ResourceKind::Texture => {
+                assert!(
+                    crate::reflect::DescriptorLayout::default()
+                        .sampled_textures
+                        .contains(binding)
+                );
+            }
+            crate::reflect::ResourceKind::Sampler => {
+                assert!(
+                    crate::reflect::DescriptorLayout::default()
+                        .samplers
+                        .contains(binding)
+                );
+                assert!(asm.contains(&format!("Binding {binding}")), "{asm}");
+            }
+            other => panic!("unexpected kind {other:?}"),
+        }
     }
+    // Both textures are served from the non-uniform runtime heap, not from per-binding variables.
+    assert!(asm.contains("OpTypeRuntimeArray"), "{asm}");
+    assert!(asm.contains("DescriptorSet 2") && asm.contains("Binding 0"), "{asm}");
     reflection
         .validate_descriptor_abi()
         .expect("reflection descriptor ABI");
@@ -1301,8 +1348,37 @@ entry:
         .expect("storage descriptor");
     assert_eq!(sampled.binding, 72);
     assert_eq!(storage.binding, 520);
-    assert!(asm.contains("Binding 72"), "{asm}");
+    assert_ne!(
+        sampled.binding, storage.binding,
+        "one Metal texture's sampled and storage views must not share a descriptor"
+    );
     assert!(asm.contains("Binding 520"), "{asm}");
+    // The two views must also stay distinct in the module: the storage view is a direct R32f
+    // storage image, while the sampled view is the image element of the runtime heap.
+    let heap_image = asm
+        .lines()
+        .filter(|line| line.contains("OpTypeRuntimeArray"))
+        .map(|line| line.split_whitespace().last().expect("element id"))
+        .find(|element| asm.contains(&format!("{element} = OpTypeImage")))
+        .expect("the heap's image runtime array");
+    let heap_image_line = asm
+        .lines()
+        .find(|line| line.trim_start().starts_with(&format!("{heap_image} = OpTypeImage")))
+        .expect("heap image type");
+    assert!(
+        heap_image_line.contains(" 2D ") && heap_image_line.contains(" Unknown"),
+        "the sampled heap element is a distinct sampled image: {asm}"
+    );
+    let storage_image_line = asm
+        .lines()
+        .find(|line| line.contains("OpTypeImage") && line.contains("R32f"))
+        .expect("storage image type");
+    let storage_image = storage_image_line.split_whitespace().next().expect("storage image id");
+    assert_ne!(
+        heap_image, storage_image,
+        "the sampled and storage views must not share an image type: {asm}"
+    );
+    assert!(asm.contains("DescriptorSet 2") && asm.contains("Binding 0"), "{asm}");
     reflection
         .validate_descriptor_abi()
         .expect("reflection descriptor ABI");
@@ -4168,11 +4244,37 @@ entry:
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let (spv, reflection) = crate::translate_sanitized_native_reflected(
+        ll,
+        Stage::Kernel,
+        &tmp,
+        passes::TransformOptions::default(),
+    )
+    .expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
+    // The unused argument still shapes its heap element from the metadata dimension, and its
+    // logical descriptor is still reported in the sampled-texture band.
     assert!(asm.contains("OpTypeImage"), "{asm}");
-    assert!(asm.contains(" 1D "), "{asm}");
-    assert!(asm.contains("Binding 32"), "{asm}");
+    assert!(
+        asm.contains(" 1D "),
+        "the metadata dimension must shape the heap element: {asm}"
+    );
+    assert!(asm.contains("OpTypeRuntimeArray"), "{asm}");
+    assert!(
+        asm.contains("DescriptorSet 2") && asm.contains("Binding 0"),
+        "{asm}"
+    );
+    let reflected = reflection
+        .binding_at(crate::reflect::ResourceKind::Texture, 0)
+        .expect("unused texture is still reflected");
+    assert_eq!(
+        reflected.descriptor.map(|descriptor| (descriptor.set, descriptor.binding)),
+        Some((0, 32))
+    );
+    assert_eq!(
+        reflected.texture_shape.map(|shape| shape.dimension),
+        Some(crate::meta::TextureDimension::D1)
+    );
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
