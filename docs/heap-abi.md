@@ -19,11 +19,12 @@ Bindings 3 and 4 are used for images whose dimension is `Dim::Buffer`; the
 plain image heap (binding 0) and the storage heap (binding 2) serve the
 others.
 
-The counts for 2-4 are the Vulkan guaranteed set minima because the local
-Vulkan header has no update-after-bind texel-buffer limit fields; the
-storage-image count is a quarter of the device limit, leaving headroom for
-the other descriptor sets. A binding the plugin's fallback loop dropped has a
-count of 0 and is not in the layout.
+The counts for 3 and 4 are the Vulkan guaranteed set minima, because the
+local Vulkan header has no update-after-bind texel-buffer limit fields. The
+storage-image count (binding 2) is a quarter of the device's update-after-bind
+storage-image limit, leaving headroom for the other descriptor sets, capped
+at 131072 and floored at 4. A binding the plugin's fallback loop dropped has
+a count of 0 and is not in the layout.
 
 ## Constant sources
 
