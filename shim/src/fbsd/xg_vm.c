@@ -1599,9 +1599,10 @@ xg_vm_vunmap(void *va)
 /*
  * The holeprobe case: one mapping over three non-adjacent runs of 3, 1 and 5 pages, every page entered and
  * wired, then unmapped. xg_vm_vmap_pa already takes a PA list, so the runs only have to be physically
- * non-adjacent for the mapping to be a mixed multi-segment descriptor. Distinct codes: -6 no such runs
- * (allocation failed or stayed adjacent after 8 attempts - logged, never a silent pass), -7 no VA,
- * -8 a page did not read back, -9 vunmap failed.
+ * non-adjacent for the mapping to be a mixed multi-segment descriptor. If no such runs can be had after
+ * 8 attempts the test is skipped with a loud warning and 0: that is allocation luck, not a mapping
+ * failure, and it must not stop the driver loading. Fatal codes: -7 no VA, -8 a page did not read
+ * back, -9 vunmap failed.
  */
 static int
 xg_vm_vmap_selftest_runs(void)
@@ -1636,8 +1637,9 @@ xg_vm_vmap_selftest_runs(void)
 			}
 	}
 	if (attempt == 8) {
-		printf("xegfx: vm: vmap runs selftest skipped - no three non-adjacent runs\n");
-		return (-6);
+		printf("xegfx: vm: WARNING: vmap runs selftest did NOT run - no three non-adjacent runs "
+		    "after 8 attempts\n");
+		return (0);
 	}
 	va = xg_vm_vmap_pa(pa, 9, VM_MEMATTR_WRITE_BACK);
 	if (va == NULL)
