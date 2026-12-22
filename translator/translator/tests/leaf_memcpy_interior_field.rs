@@ -54,8 +54,9 @@ fn interior_field_memcpy_into_a_differently_typed_local_translates_and_the_contr
         Ok(_) => panic!(
             "the control did not fire: the module translated with METAL2VULKAN_NO_LEAF_MEMCPY set"
         ),
+        // Both refusals show the memcpy stayed unlowered: which pass reports it depends on pipeline order.
         Err(e) => assert!(
-            e.contains("OpFunctionCall"),
+            e.contains("OpFunctionCall") || e.contains("llvm.memcpy"),
             "the control was refused for another reason: {e}"
         ),
     }
