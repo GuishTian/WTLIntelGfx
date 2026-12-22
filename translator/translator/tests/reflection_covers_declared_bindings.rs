@@ -8,6 +8,20 @@ use metal2vulkan::translate_sanitized_native_reflected;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+/// The external validation corpus is not part of this repo: a test that sweeps it skips when the directory is
+/// absent, and still asserts when it exists (even if empty).
+macro_rules! public_fixtures {
+    () => {{
+        let fixtures = public_fixtures();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
+        if fixtures.is_empty() && !root.is_dir() {
+            eprintln!("SKIP: {} not found (external validation corpus)", root.display());
+            return;
+        }
+        fixtures
+    }};
+}
+
 fn bindings_the_module_declares(spirv: &[u8]) -> BTreeSet<(u32, u32)> {
     let text = metal2vulkan::disassemble(spirv).expect("disassemble the translated module");
     let mut sets: Vec<(String, u32)> = Vec::new();
@@ -503,7 +517,7 @@ fn array_lengths_the_module_declares(spirv: &[u8]) -> std::collections::BTreeMap
 fn every_public_fixture_reflects_every_descriptor_it_declares() {
     let mut declared = 0;
     let mut checked = 0;
-    for path in public_fixtures() {
+    for path in public_fixtures!() {
         let source = std::fs::read_to_string(&path).expect("read fixture");
         let label = path
             .file_name()
@@ -609,7 +623,7 @@ fn every_public_fixture_reflects_every_descriptor_it_declares_under_a_shifted_la
     let layout = shifted_layout();
     let mut checked = 0;
     let mut declared = 0;
-    for path in public_fixtures() {
+    for path in public_fixtures!() {
         let source = std::fs::read_to_string(&path).expect("read fixture");
         let label = path
             .file_name()
@@ -718,8 +732,11 @@ fn stage_of(source: &str) -> Option<Stage> {
 
 fn public_fixtures() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
-    let mut paths = std::fs::read_dir(&root)
-        .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        eprintln!("SKIP: {} not found (external validation corpus)", root.display());
+        return Vec::new();
+    };
+    let mut paths = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "ll"))
@@ -950,15 +967,27 @@ fn a_constexpr_sampler_no_sample_reads_is_not_reported() {
     }
 }
 
+/// A file from the external validation corpus, which is not part of this repo: the test skips when it is absent.
+fn public_fixture(name: &str) -> Option<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public").join(name);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            eprintln!("SKIP: {} not found (external validation corpus)", path.display());
+            None
+        }
+    }
+}
+
 #[test]
 fn native_ray_instance_user_id_table_has_its_own_reserved_contract() {
-    let ll = include_str!("../validation/fixtures/public/kernel_instance_as_intersect.ll");
+    let Some(ll) = public_fixture("kernel_instance_as_intersect.ll") else { return; };
     for layout in [DEFAULT_DESCRIPTOR_LAYOUT, shifted_layout()] {
         let options = TransformOptions::default()
             .with_descriptor_layout(layout)
             .unwrap();
         let (spv, reflection) = translate_sanitized_native_reflected(
-            ll,
+            &ll,
             Stage::Kernel,
             &scratch(&format!("ray_user_ids_{}", layout.set)),
             options,
@@ -993,7 +1022,8 @@ fn native_ray_instance_user_id_table_has_its_own_reserved_contract() {
 
 #[test]
 fn native_ray_instance_user_id_table_refuses_a_real_buffer_collision() {
-    let ll = include_str!("../validation/fixtures/public/kernel_instance_as_intersect.ll").replace(
+    let Some(ll) = public_fixture("kernel_instance_as_intersect.ll") else { return; };
+    let ll = ll.replace(
         "!\"air.location_index\", i32 0, i32 1",
         "!\"air.location_index\", i32 31, i32 1",
     );

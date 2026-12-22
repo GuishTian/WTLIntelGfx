@@ -12028,13 +12028,13 @@ merge:
 
 #[test]
 fn native_raw_pointer_phi_admits_a_null_arm() {
-    let ll = include_str!("../../../validation/fixtures/public/kernel_nullable_branch_cursor.ll");
+    let Some(ll) = public_fixture("kernel_nullable_branch_cursor.ll") else { return; };
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_native_null_arm_raw_phi_{}",
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let out = crate::translate_native_no_retry(ll, Stage::Kernel).expect("no-retry translate");
+    let out = crate::translate_native_no_retry(&ll, Stage::Kernel).expect("no-retry translate");
     let asm = disassemble(&out).expect("disassemble");
     let module = load_bytes(&out).expect("load translated module");
     let src = module
@@ -12105,15 +12105,13 @@ fn native_raw_pointer_phi_admits_a_null_arm() {
 
 #[test]
 fn native_nested_loop_raw_induction_cycle_stays_raw() {
-    let ll = include_str!(
-        "../../../validation/fixtures/public/kernel_nested_loop_constant_weight_walk.ll"
-    );
+    let Some(ll) = public_fixture("kernel_nested_loop_constant_weight_walk.ll") else { return; };
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_native_nested_induction_cycle_{}",
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let out = crate::translate_native_no_retry(ll, Stage::Kernel).expect("no-retry translate");
+    let out = crate::translate_native_no_retry(&ll, Stage::Kernel).expect("no-retry translate");
     let asm = disassemble(&out).expect("disassemble");
     let module = load_bytes(&out).expect("load translated module");
     let weights = module

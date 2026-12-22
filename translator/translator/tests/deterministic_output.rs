@@ -3,6 +3,20 @@ use metal2vulkan::reflect::ResourceKind;
 use metal2vulkan::{translate_sanitized_native, translate_sanitized_native_reflected};
 use std::path::{Path, PathBuf};
 
+/// The external validation corpus is not part of this repo: a test that sweeps it skips when the directory is
+/// absent, and still asserts when it exists (even if empty).
+macro_rules! public_fixtures {
+    () => {{
+        let fixtures = public_fixtures();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
+        if fixtures.is_empty() && !root.is_dir() {
+            eprintln!("SKIP: {} not found (external validation corpus)", root.display());
+            return;
+        }
+        fixtures
+    }};
+}
+
 fn scratch(label: &str) -> PathBuf {
     let directory = std::env::temp_dir().join(format!(
         "m2v_determinism_{}_{}",
@@ -174,7 +188,7 @@ fn an_unbound_buffer_kernel_translates_to_the_same_bytes_every_time() {
 #[test]
 fn every_public_fixture_translates_to_the_same_bytes_every_time() {
     let mut checked = 0;
-    for path in public_fixtures() {
+    for path in public_fixtures!() {
         let source = std::fs::read_to_string(&path).expect("read fixture");
         let label = path
             .file_name()
@@ -198,7 +212,7 @@ fn every_public_fixture_translates_to_the_same_bytes_every_time() {
 #[test]
 fn every_public_fixture_is_stable_under_every_stage_it_translates_under() {
     let mut checked = 0;
-    for path in public_fixtures() {
+    for path in public_fixtures!() {
         let source = std::fs::read_to_string(&path).expect("read fixture");
         let name = path
             .file_name()
@@ -233,8 +247,11 @@ fn stage_of(source: &str) -> Option<Stage> {
 
 fn public_fixtures() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
-    let mut paths = std::fs::read_dir(&root)
-        .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        eprintln!("SKIP: {} not found (external validation corpus)", root.display());
+        return Vec::new();
+    };
+    let mut paths = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "ll"))

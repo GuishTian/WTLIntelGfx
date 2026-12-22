@@ -18,6 +18,19 @@ fn asm_has_line(asm: &str, needle: &str) -> bool {
     asm.lines().any(|line| line.trim() == needle)
 }
 
+/// A file from the external validation corpus (`validation/fixtures/public/`, not part of this repo). The test
+/// skips when it is absent, so a clean checkout still compiles and runs the rest.
+fn public_fixture(name: &str) -> Option<String> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public").join(name);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            eprintln!("SKIP: fixture {} not found (external validation corpus)", path.display());
+            None
+        }
+    }
+}
+
 fn whole_workgroup_options() -> crate::passes::TransformOptions {
     crate::passes::TransformOptions {
         kernel_dispatch: Some(crate::reflect::KernelDispatch::Workgroups),
