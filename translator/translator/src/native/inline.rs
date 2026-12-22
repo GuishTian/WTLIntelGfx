@@ -1065,11 +1065,8 @@ fn inline_one(
         value_map.insert(p.clone(), a.clone());
     }
     for v in &local_values {
-        if value_map.contains_key(v) {
-            value_map.insert(v.clone(), format!("%{prefix}.{}", &v[1..]));
-        } else {
-            value_map.insert(v.clone(), format!("%{prefix}.{}", &v[1..]));
-        }
+        // both branches did the same insert: a callee local always wins over a param of its name
+        value_map.insert(v.clone(), format!("%{prefix}.{}", &v[1..]));
     }
     for (p, a) in sig.params.iter().zip(call.args.iter()) {
         value_map.insert(p.clone(), a.clone());
