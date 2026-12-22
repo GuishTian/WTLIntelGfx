@@ -14365,10 +14365,20 @@ entry:
                     .is_some_and(|ty| float_types.contains(&ty))
         })
         .count();
+    // The two reads share one Inline helper (one OpLoad), so count its call sites too.
+    let float_load_calls = module
+        .all_inst_iter()
+        .filter(|instruction| {
+            instruction.class.opcode == Op::FunctionCall
+                && instruction
+                    .result_type
+                    .is_some_and(|ty| float_types.contains(&ty))
+        })
+        .count();
     assert_eq!(
-        (null_copies, float_loads),
-        (0, 2),
-        "(null-folded copies, real float loads): both helper reads must survive"
+        (null_copies, float_loads, float_load_calls),
+        (0, 1, 2),
+        "(null-folded copies, static float loads, float load call sites): both helper reads must survive"
     );
 }
 
