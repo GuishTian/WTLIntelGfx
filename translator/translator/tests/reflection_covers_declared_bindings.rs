@@ -47,6 +47,10 @@ fn bindings_the_module_declares(spirv: &[u8]) -> BTreeSet<(u32, u32)> {
                 .find(|(other, _)| *other == target)
                 .map(|(_, set)| (*set, binding))
         })
+        // The bindless heap (set 2) is implicit infrastructure, not an app binding: the ABI
+        // validator exempts it and reflection has no entry for it, so it is not a declaration
+        // the reflection is expected to cover.
+        .filter(|(set, _)| *set != metal2vulkan::reflect::BINDLESS_HEAP_SET)
         .collect()
 }
 
