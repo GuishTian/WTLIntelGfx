@@ -2234,6 +2234,7 @@ static pthread_mutex_t       g_desc_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned              g_peak_sets, g_peak_fbs;
 static nvk_buffer            g_dummyBuf;
 static nvk_image             g_dummyImg;
+static nvk_image *nvmtl_view_image(const void *view);   /* view -> image registry, defined with the view create/destroy */
 #define NVMTL_BINDLESS_SLOTS      131072
 #define NVMTL_BINDLESS_QUARANTINE 1024
 #define NVMTL_BINDLESS_SAMPLER_SLOTS 2048   /* the translator's reflect::BINDLESS_SAMPLER_SLOTS; slot 0 stays the dummy */
@@ -3063,7 +3064,16 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
             // A texture slot whose sampled view could not be built is recorded with a null handle. The descriptor
             // written for it is the dummy image, never the null handle: a null view reads as zero in NVK, and a
             // debug NVK asserts on any handle that is not a live image view.
-            if (sl && sl->kind == NVMTL_SLOT_TEX && sl->h) { ii[i] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, (VkImageView)sl->h, sl->general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }; pi = &ii[i]; }
+            if (sl && sl->kind == NVMTL_SLOT_TEX && sl->h) {
+                // the image's current tracked layout, not only the cached flag: a transition made elsewhere (compute
+                // prepare, a pass attachment, the end of a pass) cannot leave this descriptor naming a stale layout.
+                // Anything but GENERAL keeps the read-only layout, as before; the flag is still the fallback when the
+                // registry has no entry (it is also what the bind decision uses).
+                const nvk_image *vimg = nvmtl_view_image(sl->h);
+                const int general = vimg ? (VkImageLayout)vimg->layout == VK_IMAGE_LAYOUT_GENERAL : (int)sl->general;
+                ii[i] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, (VkImageView)sl->h, general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+                pi = &ii[i];
+            }
             else {
                 if (sl && sl->kind == NVMTL_SLOT_TEX) { static int said; if (!said++) nvlog("vk: texture slot %u is bound to a texture with no sampled view - the dummy image is bound instead (said once)", i - NVMTL_NBUF); }
                 pi = &dummyI;
@@ -7149,7 +7159,38 @@ int nvmtl_vk_image_view_create_aspect(nvk_image *img, uint32_t vkfmt, uint32_t a
     *out_view = v;
     return 0;
 }
-void nvmtl_vk_image_view_destroy(void *view) { if (view) pvkDestroyImageView(g_dev, (VkImageView)view, NULL); }
+/* view -> image, so a descriptor write can read the image's current tracked layout instead of a cached flag. Filled
+ * by every image view creation and removed on destroy; the destroy hook (nvmtl_bl_destroy_view) only forgets heap
+ * slots, so the registry entry is dropped here, before the real pvkDestroyImageView. */
+#define NVMTL_VIEW_IMAGES 8192
+static struct { void *view; nvk_image *img; } g_view_images[NVMTL_VIEW_IMAGES];
+static uint32_t g_view_image_n;
+static pthread_mutex_t g_view_image_lock = PTHREAD_MUTEX_INITIALIZER;
+static void nvmtl_view_image_add(void *view, nvk_image *img)
+{
+    if (!view) return;
+    pthread_mutex_lock(&g_view_image_lock);
+    if (g_view_image_n < NVMTL_VIEW_IMAGES) { g_view_images[g_view_image_n].view = view; g_view_images[g_view_image_n].img = img; g_view_image_n++; }
+    else { static int said; if (!said++) nvlog("vk: view->image registry FULL (%d views) - a slot layout falls back to its cached flag", NVMTL_VIEW_IMAGES); }
+    pthread_mutex_unlock(&g_view_image_lock);
+}
+static nvk_image *nvmtl_view_image(const void *view)
+{
+    nvk_image *img = NULL;
+    if (!view) return NULL;
+    pthread_mutex_lock(&g_view_image_lock);
+    for (uint32_t i = 0; i < g_view_image_n; i++) if (g_view_images[i].view == view) { img = g_view_images[i].img; break; }
+    pthread_mutex_unlock(&g_view_image_lock);
+    return img;
+}
+void nvmtl_vk_image_view_destroy(void *view)
+{
+    if (!view) return;
+    pthread_mutex_lock(&g_view_image_lock);
+    for (uint32_t i = 0; i < g_view_image_n; i++) if (g_view_images[i].view == view) { g_view_images[i] = g_view_images[--g_view_image_n]; break; }
+    pthread_mutex_unlock(&g_view_image_lock);
+    pvkDestroyImageView(g_dev, (VkImageView)view, NULL);
+}
 int nvmtl_vk_texel_on(void) { return g_mutable && pvkCreateBufferView != NULL; }
 int nvmtl_vk_texel_view_create(nvk_buffer *b, size_t offset, size_t range, uint32_t vkfmt, int storage, void **alias, void **view, int *storage_ok)
 {
@@ -8377,6 +8418,7 @@ int nvmtl_vk_image_view_create_range_aspect(nvk_image *img, uint32_t vkfmt, int 
     if (vg > 0) vci.pNext = &uci;
     VkImageView v = VK_NULL_HANDLE;
     VKCK(pvkCreateImageView(g_dev, &vci, NULL, &v), "vkCreateImageView(range)");
+    nvmtl_view_image_add(v, img);
     *out_view = v;
     return 0;
 }
