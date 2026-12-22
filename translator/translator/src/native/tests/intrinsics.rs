@@ -1918,8 +1918,12 @@ declare float @air.fast_tanpi.f32(float)
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+// The trig-flush tests read and write one process-wide variable: serialize them.
+static TRIG_FLUSH_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn native_fast_sincos_f32_zeroes_large_arguments() {
+    let _guard = TRIG_FLUSH_ENV.lock().unwrap();
     // The flush lowering of large arguments is the default (opt out with
     // NVMTL_XLATE_TRIG_FLUSH=0), so this test exercises the default path.
     let ll = r#"
@@ -1989,6 +1993,65 @@ declare float @air.fast_sin.f32(float)
     {
         tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
     }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn native_fast_sincos_f32_opt_out_keeps_the_plain_glsl_calls() {
+    let _guard = TRIG_FLUSH_ENV.lock().unwrap();
+    // NVMTL_XLATE_TRIG_FLUSH=0 opts out of the out-of-range zeroing, so the plain GLSL Sin/Cos stay,
+    // with no FAbs, no range compare and no range constant. The variable is restored right after the
+    // translation; the guard keeps the default-path test from seeing it.
+    std::env::set_var("NVMTL_XLATE_TRIG_FLUSH", "0");
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(ptr addrspace(1) %out, <2 x i32> %id) {
+entry:
+  %v = uitofp <2 x i32> %id to <2 x float>
+  %x = extractelement <2 x float> %v, i64 0
+  %cos = tail call fast float @air.fast_cos.f32(float %x)
+  %sin = tail call fast float @air.fast_sin.f32(float %x)
+  %sum = fadd fast float %cos, %sin
+  %sink = fcmp oge float %sum, 0.000000e+00
+  store float %sum, ptr addrspace(1) %out, align 4
+  %sink_word = zext i1 %sink to i32
+  %flag = getelementptr inbounds i32, ptr addrspace(1) %out, i64 1
+  store i32 %sink_word, ptr addrspace(1) %flag, align 4
+  ret void
+}
+
+declare float @air.fast_cos.f32(float)
+declare float @air.fast_sin.f32(float)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint*", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"id"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_native_fast_sincos_optout_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    std::env::remove_var("NVMTL_XLATE_TRIG_FLUSH");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(asm.contains("OpLoad"), "{asm}");
+    assert!(asm.contains(" Cos "), "{asm}");
+    assert!(asm.contains(" Sin "), "{asm}");
+    assert!(!asm.contains(" FAbs "), "the out-of-range zeroing must be absent: {asm}");
+    assert!(
+        !asm.contains("OpFUnordGreaterThan"),
+        "the range compare must be absent: {asm}"
+    );
+    assert!(!asm.contains("6588397"), "{asm}");
+    assert_eq!(
+        asm.matches("OpStore").count(),
+        2,
+        "both the sum and the comparison are stored: {asm}"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
