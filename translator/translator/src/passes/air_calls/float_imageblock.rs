@@ -593,9 +593,12 @@ pub(in crate::passes) fn lower_float_math(
     if name.starts_with("air.fast_tanh.") && args.len() == 1 {
         return lower_fast_tanh(ctx, res, rty, args[0]);
     }
+    // GLSL Sin/Cos are only accurate over a limited range, so hardware trig can
+    // return garbage for huge arguments: zeroing out-of-range results is the safe
+    // default, and NVMTL_XLATE_TRIG_FLUSH=0 opts out (to compare raw GLSL).
     let trig_flush = std::env::var("NVMTL_XLATE_TRIG_FLUSH")
-        .map(|v| v == "1")
-        .unwrap_or(false);
+        .map(|v| v != "0")
+        .unwrap_or(true);
     if trig_flush
         && name.starts_with("air.fast_cos.")
         && args.len() == 1

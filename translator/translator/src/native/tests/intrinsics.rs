@@ -1920,10 +1920,8 @@ declare float @air.fast_tanpi.f32(float)
 
 #[test]
 fn native_fast_sincos_f32_zeroes_large_arguments() {
-    // The zeroing of large arguments lives in the opt-in flush lowering (lower_fast_trig is
-    // only reached when NVMTL_XLATE_TRIG_FLUSH is set), so the test enables it for its run.
-    // No other test in this binary lowers air.fast_sin/cos, so the process-wide value is safe.
-    std::env::set_var("NVMTL_XLATE_TRIG_FLUSH", "1");
+    // The flush lowering of large arguments is the default (opt out with
+    // NVMTL_XLATE_TRIG_FLUSH=0), so this test exercises the default path.
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 define void @k(ptr addrspace(1) %out, <2 x i32> %id) {
@@ -1957,7 +1955,6 @@ declare float @air.fast_sin.f32(float)
     ));
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
-    std::env::remove_var("NVMTL_XLATE_TRIG_FLUSH");
     let asm = disassemble(&spv).expect("disassemble");
     // The argument must be a live loaded value, not undef, or the operand checks below prove nothing.
     assert!(asm.contains("OpLoad"), "{asm}");
