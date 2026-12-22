@@ -2237,6 +2237,7 @@ static unsigned              g_peak_sets, g_peak_fbs;
 static nvk_buffer            g_dummyBuf;
 static nvk_image             g_dummyImg;
 static nvk_image *nvmtl_view_image(const void *view);   /* view -> image registry, defined with the view create/destroy */
+static void nvmtl_view_image_remove(void *view);
 #define NVMTL_BINDLESS_SLOTS      131072
 #define NVMTL_BINDLESS_QUARANTINE 1024
 #define NVMTL_BINDLESS_SAMPLER_SLOTS 2048   /* the translator's reflect::BINDLESS_SAMPLER_SLOTS; slot 0 stays the dummy */
@@ -2770,6 +2771,10 @@ static VKAPI_ATTR void VKAPI_CALL nvmtl_bl_destroy_view(VkDevice d, VkImageView 
     // only the handle is known here: forget every kind that can be keyed by it
     for (uint8_t kind = NVMTL_BL_SAMPLED_IMAGE; kind <= NVMTL_BL_STORAGE_TEXEL; kind++)
         nvmtl_bl_forget((struct nvmtl_slot_key){ kind, (const void *)v });
+    // every image view destroy passes through this hook: drop the registry entry so no snapshot can read the image
+    // after this. Idempotent, so nvmtl_vk_image_view_destroy's own removal stays as a fast path that also works if
+    // the hook was never installed.
+    nvmtl_view_image_remove(v);
     g_bl_real_destroy_view(d, v, a);
 }
 void nvmtl_bl_hook_destroy(void) { if (!g_bl_real_destroy_view && pvkDestroyImageView) { g_bl_real_destroy_view = pvkDestroyImageView; pvkDestroyImageView = nvmtl_bl_destroy_view; } }
@@ -7338,12 +7343,17 @@ static nvk_image *nvmtl_view_image(const void *view)
     pthread_mutex_unlock(&g_view_image_lock);
     return img;
 }
-void nvmtl_vk_image_view_destroy(void *view)
+static void nvmtl_view_image_remove(void *view)
 {
     if (!view) return;
     pthread_mutex_lock(&g_view_image_lock);
     for (uint32_t i = 0; i < g_view_image_n; i++) if (g_view_images[i].view == view) { g_view_images[i] = g_view_images[--g_view_image_n]; break; }
     pthread_mutex_unlock(&g_view_image_lock);
+}
+void nvmtl_vk_image_view_destroy(void *view)
+{
+    if (!view) return;
+    nvmtl_view_image_remove(view);
     pvkDestroyImageView(g_dev, (VkImageView)view, NULL);
 }
 int nvmtl_vk_texel_on(void) { return g_mutable && pvkCreateBufferView != NULL; }
