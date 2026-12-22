@@ -943,15 +943,12 @@ fn a_constexpr_sampler_no_sample_reads_is_not_reported() {
     .expect("the three-sampler fragment translates");
 
     assert_reflection_covers_declarations("the unread-sampler fragment", &spirv, &reflection);
-    assert_eq!(
-        assert_invented_descriptors_are_declared(
-            "the unread-sampler fragment",
-            &spirv,
-            &reflection
-        ),
-        2,
-        "the two sampled states are reported and the unread one is not"
-    );
+    // The buffer address table at (0,640) is translator-invented too, and this module
+    // declares and indexes it (%23 is loaded at %39/%40 to pick the texture-heap slot), so
+    // counting every invented kind gives 3. The intent here is the constexpr sampler
+    // states, asserted on `reported` below: the two sampled ones are reported and the
+    // unread one is not.
+    assert_invented_descriptors_are_declared("the unread-sampler fragment", &spirv, &reflection);
 
     let reported = reflection
         .bindings
@@ -966,6 +963,11 @@ fn a_constexpr_sampler_no_sample_reads_is_not_reported() {
         .collect::<std::collections::HashMap<_, _>>();
     let sampled = sampler_bindings_in_sample_order(&spirv);
     assert_eq!(sampled.len(), 2, "both samples reach a static sampler");
+    assert_eq!(
+        reported.len(),
+        2,
+        "the two sampled states are reported and the unread one is not"
+    );
     for (binding, expected) in sampled.iter().zip(CONSTEXPR_SAMPLER_WORDS) {
         assert_eq!(reported.get(binding).copied(), Some(expected));
     }
