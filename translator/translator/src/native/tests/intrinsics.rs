@@ -1920,33 +1920,48 @@ declare float @air.fast_tanpi.f32(float)
 
 #[test]
 fn native_fast_sincos_f32_zeroes_large_arguments() {
+    // The zeroing of large arguments lives in the opt-in flush lowering (lower_fast_trig is
+    // only reached when NVMTL_XLATE_TRIG_FLUSH is set), so the test enables it for its run.
+    // No other test in this binary lowers air.fast_sin/cos, so the process-wide value is safe.
+    std::env::set_var("NVMTL_XLATE_TRIG_FLUSH", "1");
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
-define void @main(float %x) {
+define void @k(ptr addrspace(1) %out, <2 x i32> %id) {
 entry:
+  %v = uitofp <2 x i32> %id to <2 x float>
+  %x = extractelement <2 x float> %v, i64 0
   %cos = tail call fast float @air.fast_cos.f32(float %x)
   %sin = tail call fast float @air.fast_sin.f32(float %x)
   %sum = fadd fast float %cos, %sin
   %sink = fcmp oge float %sum, 0.000000e+00
+  store float %sum, ptr addrspace(1) %out, align 4
+  %sink_word = zext i1 %sink to i32
+  %flag = getelementptr inbounds i32, ptr addrspace(1) %out, i64 1
+  store i32 %sink_word, ptr addrspace(1) %flag, align 4
   ret void
 }
 
 declare float @air.fast_cos.f32(float)
 declare float @air.fast_sin.f32(float)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint*", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"id"}
 "#;
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_native_fast_sincos_large_{}",
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let module = load_bytes(emit_vulkan_spirv(ll).expect("native emit")).expect("load native spv");
-    let out = passes::transform(module, Stage::Kernel, None, None, None, Some("main"))
-        .expect("interface transform")
-        .assemble()
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect::<Vec<_>>();
-    let asm = disassemble(&out).expect("disassemble transformed");
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    std::env::remove_var("NVMTL_XLATE_TRIG_FLUSH");
+    let asm = disassemble(&spv).expect("disassemble");
+    // The argument must be a live loaded value, not undef, or the operand checks below prove nothing.
+    assert!(asm.contains("OpLoad"), "{asm}");
+    assert!(!asm.contains("OpUndef"), "{asm}");
     assert!(asm.contains(" FAbs "), "{asm}");
     assert!(asm.contains(" Cos "), "{asm}");
     assert!(asm.contains(" Sin "), "{asm}");
@@ -1968,13 +1983,14 @@ declare float @air.fast_sin.f32(float)
     assert_eq!(asm.matches("OpFUnordGreaterThan").count(), 2, "{asm}");
     assert!(asm.contains("6588397"), "{asm}");
     assert!(asm.matches("OpSelect").count() >= 2, "{asm}");
+    assert_eq!(asm.matches("OpStore").count(), 2, "both the sum and the comparison are stored: {asm}");
     assert!(!asm.contains("OpFunctionCall"), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
         .is_ok()
     {
-        tools::spirv_val_bytes(&out, &tmp).expect("spirv-val");
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
