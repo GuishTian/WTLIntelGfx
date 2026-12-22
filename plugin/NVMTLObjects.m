@@ -3185,8 +3185,17 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     nvmtl_surface_in_for_cb(_cb, nt);
     if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
-    if (nvmtl_vk_bind_texture_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, [nt nvsampleview])) nvlog("setVertexTexture: bind FAILED");
-    nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_stex ? [nt nvview] : NULL);
+    // A storage texture's write descriptor names VK_IMAGE_LAYOUT_GENERAL, so the image (SHADER_READ_ONLY after upload) must
+    // be moved to GENERAL, and the sampled descriptor of the same set must name it too: one image is in one layout. The
+    // compute path does the storage transition through prepare_sampled_image, which refuses inside a pass; prepare_image
+    // barriers a non-attachment image, which is legal between draws.
+    const int stex = nt->_stex != 0;
+    int general = stex;
+    if (stex && nvmtl_vk_cmd_prepare_image(&_cb->_c, [nt nvi], 1)) { static int said; if (said++ < 4) nvlog("setVertexTexture: storage texture %lu is a pass attachment - its layout belongs to the pass", (unsigned long)i); general = 0; }
+    const int br = general ? nvmtl_vk_bind_texture_view_general(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, [nt nvsampleview])
+                           : nvmtl_vk_bind_texture_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, [nt nvsampleview]);
+    if (br) nvlog("setVertexTexture: bind FAILED");
+    nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, stex ? [nt nvview] : NULL);
     }
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
@@ -3233,8 +3242,14 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         rt->_surf ? (unsigned)IOSurfaceGetID(rt->_surf) : 0u, nt->_parent != nil); }
     if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
-    if (nvmtl_vk_bind_texture_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, [nt nvsampleview])) nvlog("setFragmentTexture: bind FAILED");
-    nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_stex ? [nt nvview] : NULL);
+    // same layout rule as setVertexTexture: a storage texture is prepared to GENERAL and both of its descriptors name it
+    const int stex = nt->_stex != 0;
+    int general = stex;
+    if (stex && nvmtl_vk_cmd_prepare_image(&_cb->_c, [nt nvi], 1)) { static int said; if (said++ < 4) nvlog("setFragmentTexture: storage texture %lu is a pass attachment - its layout belongs to the pass", (unsigned long)i); general = 0; }
+    const int br = general ? nvmtl_vk_bind_texture_view_general(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, [nt nvsampleview])
+                           : nvmtl_vk_bind_texture_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, [nt nvsampleview]);
+    if (br) nvlog("setFragmentTexture: bind FAILED");
+    nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, stex ? [nt nvview] : NULL);
     if (!nt->_stex && (nt.usage & MTLTextureUsageShaderWrite)) {
         // a fragment shader writing a texture that has no storage view writes the dummy: say which texture, once per shape
         static NSMutableSet *seen; static os_unfair_lock sl = OS_UNFAIR_LOCK_INIT;
