@@ -160,6 +160,9 @@ mod format_tests {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+/// The image a resource binds. Seeded from the AIR type name and then reconciled with the emitted SPIR-V
+/// (`reflect::reconcile_texture_shapes`): it describes the emitted image, so a consumer can create its view from it.
+/// A sampled cube is the 2D array SPIR-V requires for it; a written one keeps `Cube`.
 pub struct TextureShape {
     pub dimension: TextureDimension,
     pub arrayed: bool,
