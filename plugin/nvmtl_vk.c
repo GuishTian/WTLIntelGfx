@@ -2589,12 +2589,36 @@ static int ensure_descriptors(void) {
     return result;
 }
 
-static void nvmtl_heap_write_locked(uint32_t slot, void *view)
+// What a heap slot holds. A slot is keyed by kind AND handle: the same VkImageView is a sampled image to binding 0
+// and a storage image to binding 2, and a VkBufferView is a different object from an image view that once had its
+// address. The heap bindings follow the translator's order (reflect.rs BINDLESS_*_BINDING): 0 sampled images,
+// 1 samplers, 2 storage images, 3 uniform texel buffers, 4 storage texel buffers.
+enum { NVMTL_BL_SAMPLED_IMAGE = 1, NVMTL_BL_STORAGE_IMAGE, NVMTL_BL_UNIFORM_TEXEL, NVMTL_BL_STORAGE_TEXEL };
+struct nvmtl_slot_key { uint8_t kind; const void *handle; };
+// The write for each kind, as the direct (set 0) writes do it. Bindings 2-4 were created with smaller counts than
+// binding 0 (heap_slots: update-after-bind storage images / 64 / 4) and may have been dropped, so a caller that wires
+// the storage and texel kinds must bound its slot by that binding's count, not by NVMTL_BINDLESS_SLOTS.
+static void nvmtl_heap_write_kind_locked(uint32_t slot, uint8_t kind, void *handle)
 {
-    VkDescriptorImageInfo ii = { VK_NULL_HANDLE, (VkImageView)view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_heapSet, 0, slot, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii, NULL, NULL };
+    if (!g_heapSet || !handle || slot >= NVMTL_BINDLESS_SLOTS) return;
+    VkDescriptorImageInfo ii = { VK_NULL_HANDLE, (VkImageView)handle, VK_IMAGE_LAYOUT_GENERAL };
+    VkBufferView tv = (VkBufferView)handle;
+    VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_heapSet, 0, slot, 1, 0, NULL, NULL, NULL };
+    switch (kind) {
+    case NVMTL_BL_SAMPLED_IMAGE:
+        ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; w.pImageInfo = &ii; break;
+    case NVMTL_BL_STORAGE_IMAGE:
+        w.dstBinding = 2; w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; w.pImageInfo = &ii; break;
+    case NVMTL_BL_UNIFORM_TEXEL:
+        w.dstBinding = 3; w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER; w.pTexelBufferView = &tv; break;
+    case NVMTL_BL_STORAGE_TEXEL:
+        w.dstBinding = 4; w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER; w.pTexelBufferView = &tv; break;
+    default: return;
+    }
     pvkUpdateDescriptorSets(g_dev, 1, &w, 0, NULL);
 }
+static void nvmtl_heap_write_locked(uint32_t slot, void *view) { nvmtl_heap_write_kind_locked(slot, NVMTL_BL_SAMPLED_IMAGE, view); }
 // A heap slot for a sampler an argument buffer carries (Metal argument buffers hold samplers by gpuResourceID). Samplers
 // come from nvmtl_sampler_acquire's cache, so one VkSampler per distinct state: slots are kept for the process and shared
 // by every sampler object with that state. 0 = no slot (no heap, or 2047 distinct states already placed).
@@ -2632,16 +2656,24 @@ uint32_t nvmtl_vk_bindless_put(void *view)
 }
 void nvmtl_vk_bindless_drop(uint32_t slot);
 #define NVMTL_BL_CAP (1u << 18)
-static void **g_bl_key; static uint32_t *g_bl_val; static uint32_t g_bl_n; static pthread_mutex_t g_bl_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t nvmtl_bl_hash(const void *p) { uint64_t x = (uint64_t)(uintptr_t)p; x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; return (uint32_t)x & (NVMTL_BL_CAP - 1); }
-static int nvmtl_bl_find_locked(const void *v) { uint32_t h = nvmtl_bl_hash(v); while (g_bl_key[h]) { if (g_bl_key[h] == v) return (int)h; h = (h + 1) & (NVMTL_BL_CAP - 1); } return -1; }
+static struct nvmtl_slot_key *g_bl_key; static uint32_t *g_bl_val; static uint32_t g_bl_n; static pthread_mutex_t g_bl_lock = PTHREAD_MUTEX_INITIALIZER;
+static int nvmtl_bl_same(struct nvmtl_slot_key a, struct nvmtl_slot_key b) { return a.kind == b.kind && a.handle == b.handle; }
+static uint32_t nvmtl_bl_hash(struct nvmtl_slot_key k)
+{
+    uint64_t x = (uint64_t)(uintptr_t)k.handle ^ ((uint64_t)k.kind * 0x9e3779b97f4a7c15ull);
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33;
+    return (uint32_t)x & (NVMTL_BL_CAP - 1);
+}
+// A key with a NULL handle marks an empty bucket, so an empty table needs no other marker.
+static int nvmtl_bl_find_locked(struct nvmtl_slot_key k) { uint32_t h = nvmtl_bl_hash(k); while (g_bl_key[h].handle) { if (nvmtl_bl_same(g_bl_key[h], k)) return (int)h; h = (h + 1) & (NVMTL_BL_CAP - 1); } return -1; }
 uint32_t nvmtl_bl_slot(void *view)
 {
     if (!view || !g_heapSet) return 0;
+    const struct nvmtl_slot_key key = { NVMTL_BL_SAMPLED_IMAGE, view };
     pthread_mutex_lock(&g_bl_lock);
-    if (!g_bl_key) { g_bl_key = (void **)calloc(NVMTL_BL_CAP, sizeof *g_bl_key); g_bl_val = (uint32_t *)calloc(NVMTL_BL_CAP, sizeof *g_bl_val);
+    if (!g_bl_key) { g_bl_key = (struct nvmtl_slot_key *)calloc(NVMTL_BL_CAP, sizeof *g_bl_key); g_bl_val = (uint32_t *)calloc(NVMTL_BL_CAP, sizeof *g_bl_val);
         if (!g_bl_key || !g_bl_val) { free(g_bl_key); free(g_bl_val); g_bl_key = NULL; g_bl_val = NULL; pthread_mutex_unlock(&g_bl_lock); return 0; } }
-    int at = nvmtl_bl_find_locked(view);
+    int at = nvmtl_bl_find_locked(key);
     if (at >= 0) { uint32_t s = g_bl_val[at]; pthread_mutex_unlock(&g_bl_lock); return s; }
     const int full = g_bl_n >= NVMTL_BL_CAP / 2;
     pthread_mutex_unlock(&g_bl_lock);
@@ -2649,34 +2681,40 @@ uint32_t nvmtl_bl_slot(void *view)
     uint32_t s = nvmtl_vk_bindless_put(view);
     if (!s) return 0;
     pthread_mutex_lock(&g_bl_lock);
-    at = nvmtl_bl_find_locked(view);
+    at = nvmtl_bl_find_locked(key);
     if (at >= 0) { uint32_t won = g_bl_val[at]; pthread_mutex_unlock(&g_bl_lock); nvmtl_vk_bindless_drop(s); return won; }
-    uint32_t h = nvmtl_bl_hash(view); while (g_bl_key[h]) h = (h + 1) & (NVMTL_BL_CAP - 1);
-    g_bl_key[h] = view; g_bl_val[h] = s; g_bl_n++;
+    uint32_t h = nvmtl_bl_hash(key); while (g_bl_key[h].handle) h = (h + 1) & (NVMTL_BL_CAP - 1);
+    g_bl_key[h] = key; g_bl_val[h] = s; g_bl_n++;
     pthread_mutex_unlock(&g_bl_lock);
     { static unsigned said; if (said++ < 2) nvlog("vk: bindless-all - textures reach shaders as heap slots in the per-draw table (first slot %u)", s); }
     return s;
 }
-static void nvmtl_bl_forget(const void *view)
+static void nvmtl_bl_forget(struct nvmtl_slot_key k)
 {
-    if (!view) return;
+    if (!k.handle) return;
     pthread_mutex_lock(&g_bl_lock);
-    int at = g_bl_key ? nvmtl_bl_find_locked(view) : -1;
+    int at = g_bl_key ? nvmtl_bl_find_locked(k) : -1;
     if (at < 0) { pthread_mutex_unlock(&g_bl_lock); return; }
+    const struct nvmtl_slot_key empty = { 0, NULL };
     uint32_t slot = g_bl_val[at], i = (uint32_t)at, j = i;
-    g_bl_key[i] = NULL; g_bl_n--;
+    g_bl_key[i] = empty; g_bl_n--;
     for (;;) {
         j = (j + 1) & (NVMTL_BL_CAP - 1);
-        if (!g_bl_key[j]) break;
-        uint32_t k = nvmtl_bl_hash(g_bl_key[j]);
-        if ((j > i && (k <= i || k > j)) || (j < i && (k <= i && k > j))) { g_bl_key[i] = g_bl_key[j]; g_bl_val[i] = g_bl_val[j]; g_bl_key[j] = NULL; i = j; }
+        if (!g_bl_key[j].handle) break;
+        uint32_t h = nvmtl_bl_hash(g_bl_key[j]);
+        if ((j > i && (h <= i || h > j)) || (j < i && (h <= i && h > j))) { g_bl_key[i] = g_bl_key[j]; g_bl_val[i] = g_bl_val[j]; g_bl_key[j] = empty; i = j; }
     }
     pthread_mutex_unlock(&g_bl_lock);
     nvmtl_vk_bindless_drop(slot);
 }
 static PFN_vkDestroyImageView g_bl_real_destroy_view;
 static VKAPI_ATTR void VKAPI_CALL nvmtl_bl_destroy_view(VkDevice d, VkImageView v, const VkAllocationCallbacks *a)
-{ nvmtl_bl_forget((const void *)v); g_bl_real_destroy_view(d, v, a); }
+{
+    // only the handle is known here: forget every kind that can be keyed by it
+    for (uint8_t kind = NVMTL_BL_SAMPLED_IMAGE; kind <= NVMTL_BL_STORAGE_TEXEL; kind++)
+        nvmtl_bl_forget((struct nvmtl_slot_key){ kind, (const void *)v });
+    g_bl_real_destroy_view(d, v, a);
+}
 void nvmtl_bl_hook_destroy(void) { if (!g_bl_real_destroy_view && pvkDestroyImageView) { g_bl_real_destroy_view = pvkDestroyImageView; pvkDestroyImageView = nvmtl_bl_destroy_view; } }
 void nvmtl_vk_bindless_drop(uint32_t slot)
 {
