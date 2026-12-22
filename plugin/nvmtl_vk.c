@@ -2495,17 +2495,21 @@ static int ensure_descriptors_locked(void)
                                                 VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, hnb, hb };
         VkDescriptorPoolSize hs[NVMTL_HEAP_ENTRIES];
         /* The heap's bindings in the translator's order (reflect.rs BINDLESS_*_BINDING); the fallback loop drops them
-         * from the tail, so the least essential entry is last. The storage-image and texel counts are the Vulkan guaranteed set minima, since this
-         * header has no update-after-bind limit fields for them; the translator asks for
-         * NVMTL_BINDLESS_SLOTS (131072) each. */
+         * from the tail, so the least essential entry is last. The translator asks for NVMTL_BINDLESS_SLOTS (131072) per binding; the counts below say how much of that the device allows. */
+        /* Storage images: a quarter of the device's update-after-bind set limit (the heap shares that budget with
+         * the other descriptor sets, so a quarter leaves the driver headroom), capped at the translator's ask.
+         * This header has no update-after-bind texel-buffer fields in any properties struct, so those keep the
+         * Vulkan guaranteed set minima (uniform texel buffers >= 64, storage texel buffers >= 4). */
+        VkPhysicalDeviceDescriptorIndexingProperties hdip = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES, NULL };
+        VkPhysicalDeviceProperties2 hpp2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &hdip };
+        pvkGetPhysicalDeviceProperties2(g_pdev, &hpp2);
+        const uint32_t heap_si_limit = hdip.maxDescriptorSetUpdateAfterBindStorageImages / 4;
         uint32_t heap_slots[3] = {
-            /* this header has no update-after-bind storage-image or texel-buffer limit fields in
-             * VkPhysicalDeviceLimits: use the Vulkan guaranteed set minima (storage images >= 4,
-             * uniform texel buffers >= 64, storage texel buffers >= 4) */
-            4u,
+            heap_si_limit < NVMTL_BINDLESS_SLOTS ? heap_si_limit : NVMTL_BINDLESS_SLOTS,
             64u,
             4u,
         };
+        if (heap_slots[0] == 0) heap_slots[0] = 4;
         const struct { uint32_t binding; VkDescriptorType type; uint32_t count; } heap_entries[NVMTL_HEAP_ENTRIES] = {
             { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, NVMTL_BINDLESS_SLOTS },
             { 1, VK_DESCRIPTOR_TYPE_SAMPLER, NVMTL_BINDLESS_SAMPLER_SLOTS },
