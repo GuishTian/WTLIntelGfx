@@ -1325,6 +1325,66 @@ impl EmittedImage {
     }
 }
 
+fn descriptor_set_of(module: &Module, variable: spirv::Word) -> Option<u32> {
+    module.annotations.iter().find_map(|annotation| {
+        match (
+            annotation.class.opcode,
+            annotation.operands.first(),
+            annotation.operands.get(1),
+            annotation.operands.get(2),
+        ) {
+            (
+                spirv::Op::Decorate,
+                Some(crate::spirv_module::Operand::IdRef(target)),
+                Some(crate::spirv_module::Operand::Decoration(spirv::Decoration::DescriptorSet)),
+                Some(crate::spirv_module::Operand::LiteralBit32(set)),
+            ) if *target == variable => Some(*set),
+            _ => None,
+        }
+    })
+}
+
+fn goes_through_a_runtime_array(
+    types: &std::collections::HashMap<spirv::Word, &crate::spirv_module::Instruction>,
+    pointer: spirv::Word,
+) -> bool {
+    let Some(pointee) = types
+        .get(&pointer)
+        .and_then(|instruction| instruction.operands.get(1))
+        .and_then(|operand| match operand {
+            crate::spirv_module::Operand::IdRef(pointee) => Some(*pointee),
+            _ => None,
+        })
+    else {
+        return false;
+    };
+    let mut current = pointee;
+    loop {
+        match types.get(&current) {
+            Some(instruction) if instruction.class.opcode == spirv::Op::TypeRuntimeArray => return true,
+            Some(instruction) if instruction.class.opcode == spirv::Op::TypeArray => {
+                match instruction.operands.first() {
+                    Some(crate::spirv_module::Operand::IdRef(element)) => current = *element,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn same_image(shape: &TextureShape, image: &EmittedImage) -> bool {
+    shape.component == image.component
+        && shape.writable == image.writable
+        && shape.multisampled == image.multisampled
+        && shape.storage_format == image.storage_format
+        && ((shape.dimension == image.dimension && shape.arrayed == image.arrayed)
+            || (shape.dimension == TextureDimension::Cube
+                && !shape.arrayed
+                && image.dimension == TextureDimension::D2
+                && image.arrayed))
+}
+
 fn descriptor_binding_of(module: &Module, variable: spirv::Word) -> Option<u32> {
     module.annotations.iter().find_map(|annotation| {
         match (
@@ -1910,7 +1970,10 @@ impl ShaderReflection {
             .iter()
             .filter_map(|instruction| Some((instruction.result_id?, instruction)))
             .collect::<std::collections::HashMap<_, _>>();
-        let mut declared = std::collections::HashMap::<u32, Option<EmittedImage>>::new();
+        // Keyed by descriptor, not by binding number alone: the same binding number exists in several sets, and a
+        // texture heap binds a runtime image array there too.
+        let mut declared = std::collections::HashMap::<(u32, u32), Option<EmittedImage>>::new();
+        let mut heaps = Vec::<EmittedImage>::new();
         for instruction in module
             .types_global_values
             .iter()
@@ -1922,14 +1985,24 @@ impl ShaderReflection {
             let Some(binding) = descriptor_binding_of(module, variable) else {
                 continue;
             };
-            let Some(image) = instruction
-                .result_type
-                .and_then(|pointer| pointee_of(&types, pointer))
-                .and_then(|pointee| EmittedImage::of(&types, pointee))
-            else {
+            let set = descriptor_set_of(module, variable).unwrap_or(0);
+            let Some(pointer) = instruction.result_type else {
                 continue;
             };
-            match declared.entry(binding) {
+            let Some(pointee) = pointee_of(&types, pointer) else {
+                continue;
+            };
+            let Some(image) = EmittedImage::of(&types, pointee) else {
+                continue;
+            };
+            if goes_through_a_runtime_array(&types, pointer) {
+                // The heap: several runtime image arrays alias one descriptor, so there is no image per binding.
+                if !heaps.contains(&image) {
+                    heaps.push(image);
+                }
+                continue;
+            }
+            match declared.entry((set, binding)) {
                 std::collections::hash_map::Entry::Occupied(mut seen) => {
                     if seen.get() != &Some(image) {
                         seen.insert(None);
@@ -1944,10 +2017,21 @@ impl ShaderReflection {
             let Some(shape) = resource.texture_shape.as_mut() else {
                 continue;
             };
-            let Some(binding) = resource.descriptor.map(|location| location.binding) else {
+            let Some(location) = resource.descriptor else {
                 continue;
             };
-            let Some(Some(image)) = declared.get(&binding) else {
+            let image = match declared.get(&(location.set, location.binding)) {
+                Some(Some(image)) => Some(*image),
+                Some(None) => None,
+                // A heap-served texture has no descriptor of its own: its handle is a runtime index into a
+                // runtime image array. Adopt the one heap image that is the same image, where a cube is the
+                // 2D array SPIR-V requires for a sampled one.
+                None => match heaps.iter().copied().filter(|image| same_image(shape, image)).collect::<Vec<_>>()[..] {
+                    [image] => Some(image),
+                    _ => None,
+                },
+            };
+            let Some(image) = image else {
                 continue;
             };
             shape.dimension = image.dimension;
