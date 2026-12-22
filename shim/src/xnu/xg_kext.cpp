@@ -528,6 +528,7 @@ xg_run_stage(int s)
 
 	gRunning = s;
 	xg_progress = s * 10;
+	IOLog("XeGfx: stage %d start\n", s);
 	gTraceOn = xg_env_has("xegfx.nvram_trace=1");
 	xg_spin_panic = !xg_env_has("xegfx.spin_panic=0");
 	if (gTraceOn) {
@@ -592,6 +593,8 @@ xg_run_stage(int s)
 		xg_trace_write();	/* the stage's end state, s0 */
 	}
 	gRunning = 0;
+	/* gResult holds 1 for a pass and a negative code for a failure: a positive rc is success here */
+	IOLog("XeGfx: stage %d %s rc=%d\n", s, rc > 0 ? "ok" : "FAILED", rc);
 	return rc;
 }
 
