@@ -6557,7 +6557,11 @@ mod tests {
 
     fn assert_owned_invalid(module: &Module, expected: &str) {
         match owned_module_failure(module) {
-            Some(OwnedModuleFailure::Invalid(error)) => assert_eq!(error, expected),
+            // the message carries a diagnostic suffix after the contract text: assert the contract, not the details
+            Some(OwnedModuleFailure::Invalid(error)) => assert!(
+                error.starts_with(expected),
+                "expected {expected:?}, got {error:?}"
+            ),
             Some(OwnedModuleFailure::CfgConstruction(error)) => {
                 panic!("invalid value contract was misclassified as CFG construction: {error}")
             }

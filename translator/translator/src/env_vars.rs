@@ -302,6 +302,9 @@ pub fn flm_why() -> bool {
 pub fn reloop_why() -> bool {
     present("METAL2VULKAN_RELOOP_WHY")
 }
+pub fn reloop_nest() -> Option<OsString> {
+    std::env::var_os("METAL2VULKAN_NEST")
+}
 pub fn converge_inloop() -> bool {
     present("METAL2VULKAN_CONVERGE_INLOOP")
 }
