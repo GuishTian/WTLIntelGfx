@@ -186,7 +186,7 @@ fn dump_failed(ll: &str, st: Stage, e: &str) {
 /// not be freed twice.
 #[no_mangle]
 pub unsafe extern "C" fn nvmtl_translate_free(p: *mut u8, len: usize) {
-    if !p.is_null() { unsafe { drop(Box::from_raw(std::slice::from_raw_parts_mut(p, len))); } }
+    if !p.is_null() { unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len))); } }
 }
 
 /// # Safety

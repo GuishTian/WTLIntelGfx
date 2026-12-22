@@ -89,7 +89,7 @@ fn keep_on_storage_buffer(m: &mut rspirv::dr::Module, seeds: &[u32], sb_types: &
     }
     let mut places: Vec<(usize, Instruction)> = dup.iter().map(|(&t, &n)| (m.types_global_values.iter().position(|i| i.result_id == Some(t)).unwrap() + 1,
         inst(Op::TypePointer, None, Some(n), vec![Operand::StorageClass(StorageClass::StorageBuffer), Operand::IdRef(sb_types[&t])]))).collect();
-    places.sort_by(|a, b| b.0.cmp(&a.0));
+    places.sort_by_key(|place| std::cmp::Reverse(place.0));
     for (pos, t) in places { m.types_global_values.insert(pos, t); }
 }
 
@@ -136,8 +136,8 @@ fn lower_addresses(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut m = rspirv::dr::load_bytes(bytes).map_err(|e| e.to_string())?;
     let defs: HashMap<_,_> = m.types_global_values.iter().filter_map(|i| i.result_id.map(|n|(n,i.clone()))).collect();
     let sb_types: HashMap<u32,u32> = defs.iter().filter_map(|(&n,i)| {
-        (i.class.opcode == Op::TypePointer && i.operands.first() == Some(&Operand::StorageClass(StorageClass::StorageBuffer)))
-            .then(|| (n, id(&i.operands[1]).unwrap()))
+        if i.class.opcode != Op::TypePointer || i.operands.first() != Some(&Operand::StorageClass(StorageClass::StorageBuffer)) { return None; }
+        Some((n, id(&i.operands[1]).unwrap()))
     }).collect();
     let mut bindings = HashMap::new(); let mut sets = HashMap::new();
     for a in &m.annotations {
@@ -148,8 +148,8 @@ fn lower_addresses(bytes: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     let roots: Vec<(u32,u32,u32)> = m.types_global_values.iter().filter_map(|i| {
-        (i.class.opcode == Op::Variable && i.operands.first() == Some(&Operand::StorageClass(StorageClass::StorageBuffer)))
-            .then(|| (i.result_id.unwrap(),i.result_type.unwrap(),*bindings.get(&i.result_id.unwrap()).unwrap_or(&u32::MAX)))
+        if i.class.opcode != Op::Variable || i.operands.first() != Some(&Operand::StorageClass(StorageClass::StorageBuffer)) { return None; }
+        Some((i.result_id.unwrap(),i.result_type.unwrap(),*bindings.get(&i.result_id.unwrap()).unwrap_or(&u32::MAX)))
     }).collect();
     // The translator may have made the table itself (texture sizes, argument buffers). Its buffers are still lowered,
     // through that table, when it is a storage buffer of 8-byte entries; any other table leaves the shader as it is.
@@ -270,7 +270,7 @@ fn lower_addresses(bytes: &[u8]) -> Result<Vec<u8>, String> {
                     } else { i.operands.extend([Operand::MemoryAccess(MemoryAccess::ALIGNED),Operand::LiteralBit32(align)]); }
                 }
             }
-            for o in &mut i.operands { if let Operand::IdRef(n)=o { if let Some(r)=replace.get(n) { *n=*r; } } }
+            for o in &mut i.operands { if let Operand::IdRef(n)=o { if let Some(r)=replace.get(n) { *n = *r; } } }
         }}
         let at=f.blocks[0].instructions.iter().position(|i|i.class.opcode!=Op::Variable).unwrap_or(f.blocks[0].instructions.len());
         f.blocks[0].instructions.splice(at..at,prelude);
