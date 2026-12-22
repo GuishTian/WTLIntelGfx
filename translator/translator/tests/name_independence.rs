@@ -2,6 +2,20 @@ use metal2vulkan::passes::Stage;
 use metal2vulkan::translate_sanitized_native;
 use std::path::{Path, PathBuf};
 
+/// The external validation corpus is not part of this repo: a test that sweeps it skips when the directory is
+/// absent, and still asserts when it exists (even if empty).
+macro_rules! public_fixtures {
+    () => {{
+        let fixtures = public_fixtures();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
+        if fixtures.is_empty() && !root.is_dir() {
+            eprintln!("SKIP: {} not found (external validation corpus)", root.display());
+            return;
+        }
+        fixtures
+    }};
+}
+
 const CONTRACT_NAME_PREFIXES: &[&str] = &[
     "air.",
     "llvm.",
@@ -342,7 +356,7 @@ fn an_entry_point_already_named_main_translates_like_any_other() {
 #[test]
 fn every_public_fixture_translates_the_same_under_renamed_identifiers() {
     let mut checked = 0;
-    for path in public_fixtures() {
+    for path in public_fixtures!() {
         let source = std::fs::read_to_string(&path).expect("read fixture");
         let label = path
             .file_name()
@@ -377,8 +391,11 @@ fn stage_of(source: &str) -> Option<Stage> {
 
 fn public_fixtures() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
-    let mut paths = std::fs::read_dir(&root)
-        .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        eprintln!("SKIP: {} not found (external validation corpus)", root.display());
+        return Vec::new();
+    };
+    let mut paths = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "ll"))

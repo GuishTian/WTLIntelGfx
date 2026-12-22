@@ -200,13 +200,13 @@ entry:
 
 #[test]
 fn native_vertex_narrow_integer_attributes_use_32_bit_fetch_interface() {
-    let ll = include_str!("../../../validation/fixtures/public/vertex_narrow_attributes.ll");
+    let Some(ll) = public_fixture("vertex_narrow_attributes.ll") else { return; };
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_native_narrow_attributes_{}",
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let out = crate::translate_sanitized_native(ll, Stage::Vertex, &tmp).expect("translate");
+    let out = crate::translate_sanitized_native(&ll, Stage::Vertex, &tmp).expect("translate");
     let asm = disassemble(&out).expect("disassemble transformed");
     assert!(asm.contains("OpCapability Int8"), "{asm}");
     assert!(asm.contains("OpCapability Int16"), "{asm}");
