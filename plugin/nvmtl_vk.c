@@ -229,6 +229,7 @@ static PFN_vkCreateBufferView pvkCreateBufferView; static PFN_vkDestroyBufferVie
 static void *g_dummyTexAlias, *g_dummyTexView;
 static int g_dummyTexStorage;   /* the texel dummy's format also carries STORAGE_TEXEL_BUFFER descriptors */
 static void nvmtl_spirv_texel_mask(const void *p, size_t n, uint64_t out[4]);
+static void nvmtl_heap_init_dummies(void);
 static int g_host_import; static size_t g_host_align;
 static int g_linmod;
 static PFN_vkGetMemoryHostPointerPropertiesEXT pvkGetMemoryHostPointerPropertiesEXT;
@@ -2577,6 +2578,7 @@ static int ensure_descriptors_locked(void)
                                         VK_DESCRIPTOR_TYPE_SAMPLER, sfill, NULL, NULL };
             if (hsampler) { pvkUpdateDescriptorSets(g_dev, 1, &sw, 0, NULL); g_heap_sampler_binding = 1; }
             g_heapLayout = hl; g_heapPool = hp; g_heapSet = hset;
+            nvmtl_heap_init_dummies();
             nvlog("vk: BINDLESS heap ready - set 2, %d sampled images, every slot the dummy until a texture asks for its gpuResourceID", NVMTL_BINDLESS_SLOTS);
         } else {
             nvlog("vk: BINDLESS heap NOT created (vk result %d, fill %s) - gpuResourceID stays a lookup token, a runtime-indexed texture reads element 0",
@@ -2637,6 +2639,16 @@ static void nvmtl_heap_write_kind_locked(uint32_t slot, uint8_t kind, void *hand
     pvkUpdateDescriptorSets(g_dev, 1, &w, 0, NULL);
 }
 static void nvmtl_heap_write_locked(uint32_t slot, void *view) { nvmtl_heap_write_kind_locked(slot, NVMTL_BL_SAMPLED_IMAGE, view); }
+// Slot 0 is the "no slot" value a shader can still index (exhaustion, quarantine, a dropped binding), so every
+// binding's slot 0 must hold a dummy of its descriptor type, not an unwritten PARTIALLY_BOUND descriptor.
+// Bindings 0 and 1 are pre-filled at creation; 2-4 get theirs here, skipping a binding the fallback dropped or
+// a dummy that could not be made (a storage texel dummy needs a storage-capable format).
+static void nvmtl_heap_init_dummies(void)
+{
+    if (g_heap_binding_count[2] && g_dummyStex.view) nvmtl_heap_write_kind_locked(0, NVMTL_BL_STORAGE_IMAGE, g_dummyStex.view);
+    if (g_heap_binding_count[3] && g_dummyTexView) nvmtl_heap_write_kind_locked(0, NVMTL_BL_UNIFORM_TEXEL, g_dummyTexView);
+    if (g_heap_binding_count[4] && g_dummyTexView && g_dummyTexStorage) nvmtl_heap_write_kind_locked(0, NVMTL_BL_STORAGE_TEXEL, g_dummyTexView);
+}
 // A heap slot for a sampler an argument buffer carries (Metal argument buffers hold samplers by gpuResourceID). Samplers
 // come from nvmtl_sampler_acquire's cache, so one VkSampler per distinct state: slots are kept for the process and shared
 // by every sampler object with that state. 0 = no slot (no heap, or 2047 distinct states already placed).
