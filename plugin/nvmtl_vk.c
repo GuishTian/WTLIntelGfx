@@ -227,6 +227,7 @@ static int g_mutable;
 static int g_mutable_layout;
 static PFN_vkCreateBufferView pvkCreateBufferView; static PFN_vkDestroyBufferView pvkDestroyBufferView;
 static void *g_dummyTexAlias, *g_dummyTexView;
+static int g_dummyTexStorage;   /* the texel dummy's format also carries STORAGE_TEXEL_BUFFER descriptors */
 static void nvmtl_spirv_texel_mask(const void *p, size_t n, uint64_t out[4]);
 static int g_host_import; static size_t g_host_align;
 static int g_linmod;
@@ -2477,8 +2478,9 @@ static int ensure_descriptors_locked(void)
         nvlog("vk: NO storage dummy image (RGBA8 storage refused) — a declared-but-unbound storage texture stays unwritten");
         g_dummyStex.view = NULL;
     }
-    if (g_mutable && nvmtl_vk_texel_view_create(&g_dummyBuf, 0, 256, VK_FORMAT_R8G8B8A8_UNORM, 1, &g_dummyTexAlias, &g_dummyTexView, NULL)) {
+    if (g_mutable && nvmtl_vk_texel_view_create(&g_dummyBuf, 0, 256, VK_FORMAT_R8G8B8A8_UNORM, 1, &g_dummyTexAlias, &g_dummyTexView, &g_dummyTexStorage)) {
         nvlog("vk: par3 NO texel dummy — texture buffers are turned OFF for this process (the layout stays mutable)"); g_mutable = 0; }
+    if (g_dummyTexView && !g_dummyTexStorage) nvlog("vk: the texel dummy is not storage-capable — storage texel buffers get no heap slot");
     // <wtl>
     /* The sampler a shader gets at a slot nothing was bound to. A Metal constexpr sampler defaults to mip_filter::none,
      * so this one reads level 0 only: with maxLod unclamped it picked a mip level, and CoreAnimation's Dock badge digit (a
@@ -2775,7 +2777,11 @@ static void nvmtl_heap_drop_kind(uint8_t kind, uint32_t slot)
     if (kind == NVMTL_BL_SAMPLED_IMAGE) { nvmtl_vk_bindless_drop(slot); return; }
     nvmtl_heap_space *sp = &g_heap_space[nvmtl_bl_binding(kind)];
     if (!slot || !sp->cap || slot >= sp->cap) return;
-    void *dummy = kind == NVMTL_BL_STORAGE_IMAGE ? g_dummyStex.view : NULL;
+    // the dummy must be valid for the binding's descriptor type, or the recycled slot keeps naming the old object:
+    // g_dummyTexView is created for storage only when its format supports storage texel buffers
+    void *dummy = kind == NVMTL_BL_STORAGE_IMAGE ? g_dummyStex.view
+                : kind == NVMTL_BL_UNIFORM_TEXEL ? g_dummyTexView
+                : kind == NVMTL_BL_STORAGE_TEXEL && g_dummyTexStorage ? g_dummyTexView : NULL;
     pthread_mutex_lock(&g_heap_lock);
     nvmtl_heap_write_kind_locked(slot, kind, dummy);
     sp->fifo[(sp->head + sp->n) % sp->cap] = slot; sp->n++;
@@ -7290,12 +7296,26 @@ int nvmtl_vk_texel_view_create(nvk_buffer *b, size_t offset, size_t range, uint3
 }
 void nvmtl_vk_texel_view_destroy(void *alias, void *view)
 {
+    // the heap map holds this handle for both texel kinds: forget them while the view is still alive, so the
+    // recycled slots are rewritten with the dummy instead of keeping a destroyed VkBufferView
+    if (view) {
+        nvmtl_bl_forget((struct nvmtl_slot_key){ NVMTL_BL_UNIFORM_TEXEL, view });
+        nvmtl_bl_forget((struct nvmtl_slot_key){ NVMTL_BL_STORAGE_TEXEL, view });
+    }
     if (view && pvkDestroyBufferView) pvkDestroyBufferView(g_dev, (VkBufferView)view, NULL);
     if (alias) pvkDestroyBuffer(g_dev, (VkBuffer)alias, NULL);
 }
 int nvmtl_vk_bind_texel_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view, int storage)
 {
     if (index >= NVMTL_NTEX) { nvlog("bind texel view: index %u is outside [0,%d)", index, NVMTL_NTEX); return -1; }
+    if (view && g_heapSet) {
+        // register the view in heap binding 3 (and 4 when the same view is also bound as a storage texel buffer);
+        // a per-kind space keeps the slot inside that binding's real count, and the direct bind below stays
+        if (!nvmtl_bl_slot_kind(view, NVMTL_BL_UNIFORM_TEXEL)) { static int said; if (!said++) nvlog("vk: no uniform-texel heap slot left - a bindless texel read of this view reads the heap's dummy"); }
+        // a storage texel key is only registered when its drop can be reset to a storage-capable dummy; otherwise a
+        // recycled slot would keep the destroyed VkBufferView, so the direct set-0 bind is the only carrier
+        if (storage && index < NVMTL_NSTEX && g_dummyTexStorage && !nvmtl_bl_slot_kind(view, NVMTL_BL_STORAGE_TEXEL)) { static int said; if (!said++) nvlog("vk: no storage-texel heap slot left - a bindless texel write to this view reads the heap's dummy"); }
+    }
     int rc = nvmtl_bind_slot(c, set, NVMTL_NBUF + index, NVMTL_SLOT_TEXBUF, view, 0);
     if (index < NVMTL_NSTEX) nvmtl_bind_slot(c, set, NVMTL_STEX_BASE + index, storage && view ? NVMTL_SLOT_TEXBUF : NVMTL_SLOT_NONE, storage ? view : NULL, 0);
     return rc;
