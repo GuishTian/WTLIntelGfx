@@ -561,6 +561,19 @@ mod table_ubo;
 mod g2_inline;
 mod linearize;
 
+/// A file from the external test corpus (`$HOME/nvmtl-tests`, not part of this repo). The test skips when it is
+/// absent, so a clean checkout still runs the rest.
+#[cfg(test)]
+fn nvmtl_test_fixture(rel: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let path = std::path::Path::new(&home).join("nvmtl-tests").join(rel);
+    if !path.exists() {
+        eprintln!("SKIP: fixture {} not found", path.display());
+        return None;
+    }
+    Some(path)
+}
+
 #[cfg(test)]
 mod gl_translation_tests {
     use super::*;
@@ -721,7 +734,8 @@ mod pixel_sampler_checks {
  use spirv_tools::val::Validator;
  #[test]
  fn compositor_pixel_sampler_spirv_validates() {
-  let ll=std::fs::read_to_string("$HOME/nvmtl-tests/k7-diagnostic/GPUPass.ll").unwrap();
+  let Some(path)=nvmtl_test_fixture("k7-diagnostic/GPUPass.ll") else { return; };
+  let ll=std::fs::read_to_string(path).unwrap();
   let ll=std::ffi::CString::new(ll).unwrap();let stage=std::ffi::CString::new("fragment").unwrap();
   for filter in ["Nearest","Linear"] { for gamma in [0u8,4] {
    let state=serde_json::json!({"min_filter":filter,"mag_filter":filter,"mip_filter":"None","address_mode_s":"ClampToEdge","address_mode_t":"ClampToEdge","address_mode_r":"ClampToEdge","coordinates":"Pixel","compare_function":"None","max_anisotropy":1,"lod_min_clamp":0.0,"lod_max_clamp":1000.0,"border_color":"TransparentBlack","reduction":"WeightedAverage","lod_bias":0.0});
@@ -739,14 +753,19 @@ mod pixel_sampler_checks {
 }
 #[cfg(test)]
 mod ca_named_checks {
+ use crate::nvmtl_test_fixture;
  use spirv_tools::val::Validator;
  #[test] fn ca_named_modules_validate() {
+  let mut ran=0;
   for name in ["fixed_vert_lpf_spc","fixed_frag_lpf_cpf"] {
-   let b=std::fs::read(format!("$HOME/nvmtl-tests/k7-diagnostic/named-{name}.spv")).unwrap();
+   let Some(path)=nvmtl_test_fixture(&format!("k7-diagnostic/named-{name}.spv")) else { continue; };
+   ran+=1;
+   let b=std::fs::read(path).unwrap();
    let w:Vec<u32>=b.chunks_exact(4).map(|c|u32::from_le_bytes(c.try_into().unwrap())).collect();
    spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2)).validate(&w,None).unwrap();
    println!("PASS CoreAnimation {name}: named scalar/vector specialization validates");
   }
+  if ran==0 { println!("SKIP ca_named_modules_validate: no fixtures"); }
  }
 }
 

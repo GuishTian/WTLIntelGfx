@@ -2,6 +2,20 @@ use metal2vulkan::passes::Stage;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// The external validation corpus is not part of this repo: a test that sweeps it skips when the directory is
+/// absent, and still asserts when it exists (even if empty).
+macro_rules! public_fixtures {
+    () => {{
+        let fixtures = public_fixtures();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
+        if fixtures.is_empty() && !root.is_dir() {
+            eprintln!("SKIP: {} not found (external validation corpus)", root.display());
+            return;
+        }
+        fixtures
+    }};
+}
+
 const NOT_ENFORCED_BY_SPIRV_VAL: &[&str] = &[
     "ClipDistance",
     "GroupNonUniformArithmetic",
@@ -23,7 +37,7 @@ const IMAGE_CAPABILITIES: &[(&str, &str, bool)] = &[
 #[test]
 fn every_declared_image_capability_has_an_image_that_needs_it() {
     let mut checked = 0;
-    for path in public_fixtures() {
+    for path in public_fixtures!() {
         let source = std::fs::read_to_string(&path).expect("read fixture");
         let label = path
             .file_name()
@@ -78,7 +92,7 @@ const IMPLIED_BY_ANOTHER: &[&str] = &["GroupNonUniform"];
 fn no_public_fixture_declares_a_capability_it_does_not_need() {
     let mut checked = 0;
     let mut stripped = 0;
-    for path in public_fixtures() {
+    for path in public_fixtures!() {
         let source = std::fs::read_to_string(&path).expect("read fixture");
         let label = path
             .file_name()
@@ -135,6 +149,10 @@ const GROUP_ARITHMETIC_OPCODES: &[&str] = &[
 
 #[test]
 fn group_arithmetic_capability_follows_the_group_operation() {
+    if !Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public").is_dir() {
+        eprintln!("SKIP: validation/fixtures/public not found (external validation corpus)");
+        return;
+    }
     let mut checked = 0;
     for (label, text) in translated_fixtures() {
         let declared = capability_names(&text);
@@ -169,6 +187,10 @@ fn group_arithmetic_capability_follows_the_group_operation() {
 
 #[test]
 fn variable_pointers_is_not_declared_for_addresses() {
+    if !Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public").is_dir() {
+        eprintln!("SKIP: validation/fixtures/public not found (external validation corpus)");
+        return;
+    }
     let mut checked = 0;
     for (label, text) in translated_fixtures() {
         let declared = capability_names(&text);
@@ -314,8 +336,11 @@ fn stage_of(source: &str) -> Option<Stage> {
 
 fn public_fixtures() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
-    let mut paths = std::fs::read_dir(&root)
-        .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        eprintln!("SKIP: {} not found (external validation corpus)", root.display());
+        return Vec::new();
+    };
+    let mut paths = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "ll"))
