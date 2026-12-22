@@ -29,7 +29,7 @@
 			<key>IONameMatch</key>
 			<string>display</string>
 			<key>IOPCIMatch</key>
-			<string>0x7d678086</string>
+			<string>0x7d558086 0x7d678086</string>
 			<key>IOProbeScore</key>
 			<integer>20001</integer>
 			<key>IOProviderClass</key>

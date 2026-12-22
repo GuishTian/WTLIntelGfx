@@ -4,6 +4,20 @@ use metal2vulkan::reflect::ShaderReflection;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// The external validation corpus is not part of this repo: a test that sweeps it skips when the directory is
+/// absent, and still asserts when it exists (even if empty).
+macro_rules! public_fixtures {
+    () => {{
+        let fixtures = public_fixtures();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
+        if fixtures.is_empty() && !root.is_dir() {
+            eprintln!("SKIP: {} not found (external validation corpus)", root.display());
+            return;
+        }
+        fixtures
+    }};
+}
+
 const CUBE_TEXEL_COPY: &str = r#"target triple = "spirv-unknown-vulkan1.2"
 
 define void @copy_cube_face(ptr addrspace(1) %src, ptr addrspace(1) %dst, <2 x i32> %coord, i32 %face) {
@@ -120,7 +134,7 @@ fn a_texel_read_cube_reflects_the_two_dimensional_array_it_binds() {
 fn every_public_fixture_reflects_the_images_it_binds() {
     let mut checked = 0;
     let mut shapes = 0;
-    for path in public_fixtures() {
+    for path in public_fixtures!() {
         let source = std::fs::read_to_string(&path).expect("read fixture");
         let label = path
             .file_name()
@@ -147,47 +161,102 @@ fn every_public_fixture_reflects_the_images_it_binds() {
     );
 }
 
+fn shape_key(shape: &TextureShape) -> (TextureDimension, bool, bool, TextureComponent, bool) {
+    (
+        shape.dimension,
+        shape.arrayed,
+        shape.multisampled,
+        shape.component,
+        shape.writable,
+    )
+}
+
 fn assert_shapes_match_the_module(
     label: &str,
     spirv: &[u8],
     reflection: &ShaderReflection,
 ) -> usize {
-    let declared = images_the_module_declares(spirv);
+    let (declared, heaps) = images_the_module_declares(spirv);
     let mut checked = 0;
+    let mut ambiguous: HashMap<(u32, u32), Vec<TextureShape>> = HashMap::new();
+    let mut unresolved: Vec<TextureShape> = Vec::new();
     for resource in &reflection.bindings {
         let (Some(shape), Some(location)) = (resource.texture_shape, resource.descriptor) else {
             continue;
         };
-        let Some(Some(image)) = declared.get(&location.binding) else {
+        let Some(images) = declared.get(&(location.set, location.binding)) else {
+            unresolved.push(shape);
             continue;
         };
+        if images.len() > 1 {
+            // Several image variables alias one descriptor: a texture heap. Which handle serves which
+            // resource is a runtime value, so the correspondence is checked per descriptor below.
+            ambiguous
+                .entry((location.set, location.binding))
+                .or_default()
+                .push(shape);
+            continue;
+        }
+        let image = images[0];
         assert_eq!(
-            (
-                shape.dimension,
-                shape.arrayed,
-                shape.multisampled,
-                shape.component,
-                shape.writable
-            ),
-            (
-                image.dimension,
-                image.arrayed,
-                image.multisampled,
-                image.component,
-                image.writable
-            ),
-            "{label} reflects {:?}({}) at binding {} with a shape the module's OpTypeImage \
+            shape_key(&shape),
+            shape_key(&image),
+            "{label} reflects {:?}({}) at set {} binding {} with a shape the module's OpTypeImage \
              contradicts; a view built from it would not match the image variable",
             resource.kind,
             resource.metal_index,
+            location.set,
             location.binding
         );
         checked += 1;
     }
+    for ((set, binding), shapes) in ambiguous {
+        let images = &declared[&(set, binding)];
+        let mut reflected = shapes.iter().map(|shape| format!("{:?}", shape_key(shape))).collect::<Vec<_>>();
+        let mut module = images.iter().map(|image| format!("{:?}", shape_key(image))).collect::<Vec<_>>();
+        reflected.sort();
+        reflected.dedup();
+        module.sort();
+        module.dedup();
+        assert_eq!(
+            reflected, module,
+            "{label}: the {} textures sharing set {set} binding {binding} must correspond to the \
+             module's {} image types",
+            shapes.len(),
+            images.len()
+        );
+        checked += shapes.len();
+    }
+    if !unresolved.is_empty() && !heaps.is_empty() {
+        // A heap-served texture has no descriptor of its own: it is one element of a runtime image array, and the
+        // handle that picks the element is a runtime value. Check the collections correspond instead.
+        let mut reflected = unresolved
+            .iter()
+            .map(|shape| format!("{:?}", shape_key(shape)))
+            .collect::<Vec<_>>();
+        let mut module = heaps
+            .values()
+            .flatten()
+            .map(|image| format!("{:?}", shape_key(image)))
+            .collect::<Vec<_>>();
+        reflected.sort();
+        reflected.dedup();
+        module.sort();
+        module.dedup();
+        assert_eq!(
+            reflected, module,
+            "{label}: the {} heap-served textures must correspond to the module's {} heap image types",
+            unresolved.len(),
+            module.len()
+        );
+        checked += unresolved.len();
+    }
     checked
 }
 
-fn images_the_module_declares(spirv: &[u8]) -> HashMap<u32, Option<TextureShape>> {
+type ImagesByLocation = HashMap<(u32, u32), Vec<TextureShape>>;
+
+fn images_the_module_declares(spirv: &[u8]) -> (ImagesByLocation, ImagesByLocation) {
     let text = metal2vulkan::disassemble(spirv).expect("disassemble the translated module");
     let mut floats = Vec::new();
     let mut signed_integers = Vec::new();
@@ -195,14 +264,21 @@ fn images_the_module_declares(spirv: &[u8]) -> HashMap<u32, Option<TextureShape>
     let mut images: HashMap<String, TextureShape> = HashMap::new();
     let mut pointees: HashMap<String, String> = HashMap::new();
     let mut elements: HashMap<String, String> = HashMap::new();
+    let mut runtime_arrays: HashMap<String, String> = HashMap::new();
     let mut variables: HashMap<String, String> = HashMap::new();
     let mut bindings: Vec<(String, u32)> = Vec::new();
+    let mut descriptor_sets: HashMap<String, u32> = HashMap::new();
     for line in text.lines() {
         let tokens = line.split_whitespace().collect::<Vec<_>>();
         match tokens.as_slice() {
             ["OpDecorate", target, "Binding", value] => {
                 if let Ok(value) = value.parse::<u32>() {
                     bindings.push(((*target).to_string(), value));
+                }
+            }
+            ["OpDecorate", target, "DescriptorSet", value] => {
+                if let Ok(value) = value.parse::<u32>() {
+                    descriptor_sets.insert((*target).to_string(), value);
                 }
             }
             [result, "=", "OpTypeFloat", ..] => floats.push((*result).to_string()),
@@ -216,9 +292,11 @@ fn images_the_module_declares(spirv: &[u8]) -> HashMap<u32, Option<TextureShape>
             [result, "=", "OpTypePointer", _, pointee] => {
                 pointees.insert((*result).to_string(), (*pointee).to_string());
             }
-            [result, "=", "OpTypeArray", element, _]
-            | [result, "=", "OpTypeRuntimeArray", element] => {
+            [result, "=", "OpTypeArray", element, _] => {
                 elements.insert((*result).to_string(), (*element).to_string());
+            }
+            [result, "=", "OpTypeRuntimeArray", element] => {
+                runtime_arrays.insert((*result).to_string(), (*element).to_string());
             }
             [result, "=", "OpVariable", pointer, _] => {
                 variables.insert((*result).to_string(), (*pointer).to_string());
@@ -261,7 +339,8 @@ fn images_the_module_declares(spirv: &[u8]) -> HashMap<u32, Option<TextureShape>
             _ => {}
         }
     }
-    let mut declared: HashMap<u32, Option<TextureShape>> = HashMap::new();
+    let mut declared: ImagesByLocation = HashMap::new();
+    let mut heaps: ImagesByLocation = HashMap::new();
     for (variable, binding) in bindings {
         let Some(pointer) = variables.get(&variable) else {
             continue;
@@ -269,22 +348,24 @@ fn images_the_module_declares(spirv: &[u8]) -> HashMap<u32, Option<TextureShape>
         let Some(mut pointee) = pointees.get(pointer).cloned() else {
             continue;
         };
+        let mut heap = false;
         while let Some(element) = elements.get(&pointee) {
+            pointee = element.clone();
+        }
+        if let Some(element) = runtime_arrays.get(&pointee) {
+            heap = true;
             pointee = element.clone();
         }
         let Some(image) = images.get(&pointee).copied() else {
             continue;
         };
-        declared
-            .entry(binding)
-            .and_modify(|seen| {
-                if *seen != Some(image) {
-                    *seen = None;
-                }
-            })
-            .or_insert(Some(image));
+        let set = descriptor_sets.get(&variable).copied().unwrap_or(0);
+        let images = if heap { heaps.entry((set, binding)) } else { declared.entry((set, binding)) }.or_default();
+        if !images.contains(&image) {
+            images.push(image);
+        }
     }
-    declared
+    (declared, heaps)
 }
 
 fn translate(source: &str, stage: Stage, label: &str) -> (Vec<u8>, ShaderReflection) {
@@ -321,8 +402,11 @@ fn stage_of(source: &str) -> Option<Stage> {
 
 fn public_fixtures() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
-    let mut paths = std::fs::read_dir(&root)
-        .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        eprintln!("SKIP: {} not found (external validation corpus)", root.display());
+        return Vec::new();
+    };
+    let mut paths = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "ll"))

@@ -499,12 +499,75 @@ exit:
         !loaded_i16.is_empty(),
         "direct source load was replaced with zero:\n{asm}"
     );
+    // The store's value now comes back from an inlined helper: the helper converts the table
+    // address to a device pointer, loads the i16, and returns a phi of that load and null.
+    let nulls = module
+        .types_global_values
+        .iter()
+        .filter_map(|instruction| {
+            (instruction.class.opcode == Op::ConstantNull).then_some(instruction.result_id?)
+        })
+        .collect::<HashSet<_>>();
+    let call = module
+        .all_inst_iter()
+        .find(|instruction| {
+            instruction.class.opcode == Op::FunctionCall
+                && instruction.result_id.is_some_and(|id| {
+                    module.all_inst_iter().any(|store| {
+                        store.class.opcode == Op::Store
+                            && matches!(store.operands.get(1), Some(Operand::IdRef(value)) if *value == id)
+                    })
+                })
+        })
+        .expect("the loaded value must reach the store through the helper call");
+    let callee = match call.operands.first() {
+        Some(Operand::IdRef(callee)) => *callee,
+        other => panic!("no callee: {other:?}"),
+    };
+    let helper = module
+        .functions
+        .iter()
+        .find(|function| function.def.as_ref().and_then(|def| def.result_id) == Some(callee))
+        .expect("the store's helper is defined in the module");
     assert!(
-        module.all_inst_iter().any(|instruction| {
-            instruction.class.opcode == Op::Store
-                && matches!(instruction.operands.get(1), Some(Operand::IdRef(value)) if loaded_i16.contains(value))
+        matches!(helper.def.as_ref().and_then(|def| def.operands.first()), Some(Operand::FunctionControl(control)) if control.contains(spirv::FunctionControl::INLINE)),
+        "the helper must be inlined:\n{asm}"
+    );
+    let converted = helper
+        .all_inst_iter()
+        .find(|instruction| instruction.class.opcode == Op::ConvertUToPtr)
+        .and_then(|instruction| instruction.result_id)
+        .expect("the helper converts the table address");
+    let loaded = helper
+        .all_inst_iter()
+        .find(|instruction| {
+            instruction.class.opcode == Op::Load
+                && instruction.operands.first() == Some(&Operand::IdRef(converted))
+        })
+        .and_then(|instruction| instruction.result_id)
+        .expect("the helper loads through the converted pointer");
+    let phi = helper
+        .all_inst_iter()
+        .find(|instruction| {
+            instruction.class.opcode == Op::Phi
+                && instruction.operands.iter().any(|operand| matches!(operand, Operand::IdRef(value) if *value == loaded))
+        })
+        .and_then(|instruction| instruction.result_id)
+        .expect("the helper returns the load or null");
+    assert!(
+        helper.all_inst_iter().any(|instruction| {
+            instruction.class.opcode == Op::Phi
+                && instruction.result_id == Some(phi)
+                && instruction.operands.iter().any(|operand| matches!(operand, Operand::IdRef(value) if nulls.contains(value)))
         }),
-        "direct destination store was discarded:\n{asm}"
+        "the helper's phi must also carry the null fallback:\n{asm}"
+    );
+    assert!(
+        helper
+            .all_inst_iter()
+            .any(|instruction| instruction.class.opcode == Op::ReturnValue
+                && instruction.operands.first() == Some(&Operand::IdRef(phi))),
+        "the helper returns the phi:\n{asm}"
     );
     tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
     let _ = std::fs::remove_dir_all(tmp);
@@ -610,17 +673,77 @@ entry:
             _ => {}
         }
     }
-    let two_hops = module.all_inst_iter().any(|instruction| {
-        instruction.class.opcode == Op::Store
-            && matches!(instruction.operands.get(1), Some(Operand::IdRef(value)) if sevens.contains(value))
-            && matches!(instruction.operands.first(), Some(Operand::IdRef(pointer)) if address_of
-                .get(pointer)
-                .and_then(|word| loaded_from.get(word))
-                .is_some_and(|table| address_of.contains_key(table)))
-    });
+    // The first hop and the load now live in an inlined helper; the store converts its result
+    // again. The chain is: helper ConvertUToPtr -> helper Load -> OpFunctionCall ->
+    // ConvertUToPtr -> store of the 7.
+    let store_pointer = module
+        .all_inst_iter()
+        .find(|instruction| {
+            instruction.class.opcode == Op::Store
+                && matches!(instruction.operands.get(1), Some(Operand::IdRef(value)) if sevens.contains(value))
+        })
+        .and_then(|instruction| match instruction.operands.first() {
+            Some(Operand::IdRef(pointer)) => Some(*pointer),
+            _ => None,
+        })
+        .expect("the 7 is stored");
+    let second_hop = module
+        .all_inst_iter()
+        .find(|instruction| {
+            instruction.class.opcode == Op::ConvertUToPtr
+                && instruction.result_id == Some(store_pointer)
+        })
+        .and_then(|instruction| match instruction.operands.first() {
+            Some(Operand::IdRef(source)) => Some(*source),
+            _ => None,
+        })
+        .expect("the stored pointer is a ConvertUToPtr");
+    let call = module
+        .all_inst_iter()
+        .find(|instruction| {
+            instruction.class.opcode == Op::FunctionCall && instruction.result_id == Some(second_hop)
+        })
+        .expect("the second hop converts the helper's result");
+    let callee = match call.operands.first() {
+        Some(Operand::IdRef(callee)) => *callee,
+        other => panic!("no callee: {other:?}"),
+    };
+    let helper = module
+        .functions
+        .iter()
+        .find(|function| function.def.as_ref().and_then(|def| def.result_id) == Some(callee))
+        .expect("the helper is defined in the module");
     assert!(
-        two_hops,
-        "the 7 must be stored through the device pointer READ FROM the table (two OpConvertUToPtr hops):\n{asm}"
+        matches!(helper.def.as_ref().and_then(|def| def.operands.first()), Some(Operand::FunctionControl(control)) if control.contains(spirv::FunctionControl::INLINE)),
+        "the helper must be inlined:\n{asm}"
+    );
+    let first_hop = helper
+        .all_inst_iter()
+        .find(|instruction| instruction.class.opcode == Op::ConvertUToPtr)
+        .and_then(|instruction| instruction.result_id)
+        .expect("the helper performs the first hop");
+    let helper_load = helper
+        .all_inst_iter()
+        .find(|instruction| {
+            instruction.class.opcode == Op::Load
+                && instruction.operands.first() == Some(&Operand::IdRef(first_hop))
+        })
+        .and_then(|instruction| instruction.result_id)
+        .expect("the helper loads from the table-derived pointer");
+    let phi = helper
+        .all_inst_iter()
+        .find(|instruction| {
+            instruction.class.opcode == Op::Phi
+                && instruction.operands.iter().any(|operand| matches!(operand, Operand::IdRef(value) if *value == helper_load))
+        })
+        .and_then(|instruction| instruction.result_id)
+        .expect("the helper returns a phi of the load");
+    assert!(
+        helper
+            .all_inst_iter()
+            .any(|instruction| instruction.class.opcode == Op::ReturnValue
+                && instruction.operands.first() == Some(&Operand::IdRef(phi))),
+        "the helper returns the phi:\n{asm}"
     );
     for ty in &b78_wrapper_types {
         let pointee = module
@@ -1565,7 +1688,62 @@ declare extern_weak i64 @mtl.force_not_checked.load.i64.p1(ptr addrspace(1)) sec
     let asm = disassemble(&spv).expect("disassemble");
     assert!(asm.contains("PhysicalStorageBuffer64"), "{asm}");
     assert!(asm.contains("OpConvertUToPtr"), "{asm}");
-    assert!(!asm.contains("OpFunctionCall"), "{asm}");
+    // The force-not-checked load is lowered through an inlined null-BDA-guarded helper, not
+    // left as a call to the externally defined mtl.force_not_checked symbol.
+    let module = load_bytes(&spv).expect("load translated module");
+    let i64_types = module
+        .types_global_values
+        .iter()
+        .filter_map(|instruction| {
+            (instruction.class.opcode == Op::TypeInt
+                && matches!(instruction.operands.first(), Some(Operand::LiteralBit32(64)))
+                && matches!(instruction.operands.get(1), Some(Operand::LiteralBit32(0))))
+            .then_some(instruction.result_id?)
+        })
+        .collect::<HashSet<_>>();
+    let calls = module
+        .all_inst_iter()
+        .filter(|instruction| instruction.class.opcode == Op::FunctionCall)
+        .collect::<Vec<_>>();
+    assert!(
+        !calls.is_empty(),
+        "the load goes through the BDA helper:\n{asm}"
+    );
+    for call in calls {
+        let callee = match call.operands.first() {
+            Some(Operand::IdRef(callee)) => *callee,
+            other => panic!("no callee: {other:?}"),
+        };
+        let helper = module
+            .functions
+            .iter()
+            .find(|function| function.def.as_ref().and_then(|def| def.result_id) == Some(callee))
+            .expect("every call targets a helper defined in the module, not the external load");
+        assert!(
+            matches!(helper.def.as_ref().and_then(|def| def.operands.first()), Some(Operand::FunctionControl(control)) if control.contains(spirv::FunctionControl::INLINE)),
+            "the helper must be inlined:\n{asm}"
+        );
+        assert!(
+            helper.def.as_ref().and_then(|def| def.result_type).is_some_and(|ty| i64_types.contains(&ty)),
+            "the helper returns i64:\n{asm}"
+        );
+        let parameters = helper
+            .parameters
+            .iter()
+            .filter(|instruction| instruction.class.opcode == Op::FunctionParameter)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parameters.len(),
+            2,
+            "the helper takes the BDA and the offset:\n{asm}"
+        );
+        for parameter in parameters {
+            assert!(
+                parameter.result_type.is_some_and(|ty| i64_types.contains(&ty)),
+                "both helper parameters are i64:\n{asm}"
+            );
+        }
+    }
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -12028,13 +12206,13 @@ merge:
 
 #[test]
 fn native_raw_pointer_phi_admits_a_null_arm() {
-    let ll = include_str!("../../../validation/fixtures/public/kernel_nullable_branch_cursor.ll");
+    let Some(ll) = public_fixture("kernel_nullable_branch_cursor.ll") else { return; };
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_native_null_arm_raw_phi_{}",
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let out = crate::translate_native_no_retry(ll, Stage::Kernel).expect("no-retry translate");
+    let out = crate::translate_native_no_retry(&ll, Stage::Kernel).expect("no-retry translate");
     let asm = disassemble(&out).expect("disassemble");
     let module = load_bytes(&out).expect("load translated module");
     let src = module
@@ -12105,15 +12283,13 @@ fn native_raw_pointer_phi_admits_a_null_arm() {
 
 #[test]
 fn native_nested_loop_raw_induction_cycle_stays_raw() {
-    let ll = include_str!(
-        "../../../validation/fixtures/public/kernel_nested_loop_constant_weight_walk.ll"
-    );
+    let Some(ll) = public_fixture("kernel_nested_loop_constant_weight_walk.ll") else { return; };
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_native_nested_induction_cycle_{}",
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let out = crate::translate_native_no_retry(ll, Stage::Kernel).expect("no-retry translate");
+    let out = crate::translate_native_no_retry(&ll, Stage::Kernel).expect("no-retry translate");
     let asm = disassemble(&out).expect("disassemble");
     let module = load_bytes(&out).expect("load translated module");
     let weights = module
@@ -12340,8 +12516,8 @@ rhs:
     assert!(
         !asm.contains("OpTypePointer Private")
             && asm.contains("OpConstantNull")
-            && asm.contains("OpCopyObject"),
-        "expected typed zero values without private pointer backing:\n{asm}"
+            && !asm.contains("OpUndef"),
+        "expected typed zero values without private pointer backing or an opaque address:\n{asm}"
     );
     if std::process::Command::new("spirv-val")
         .arg("--version")
@@ -14367,10 +14543,20 @@ entry:
                     .is_some_and(|ty| float_types.contains(&ty))
         })
         .count();
+    // The two reads share one Inline helper (one OpLoad), so count its call sites too.
+    let float_load_calls = module
+        .all_inst_iter()
+        .filter(|instruction| {
+            instruction.class.opcode == Op::FunctionCall
+                && instruction
+                    .result_type
+                    .is_some_and(|ty| float_types.contains(&ty))
+        })
+        .count();
     assert_eq!(
-        (null_copies, float_loads),
-        (0, 2),
-        "(null-folded copies, real float loads): both helper reads must survive"
+        (null_copies, float_loads, float_load_calls),
+        (0, 1, 2),
+        "(null-folded copies, static float loads, float load call sites): both helper reads must survive"
     );
 }
 

@@ -507,6 +507,8 @@ pub(in crate::native) fn structured_plan_inner8(
                     loop_break_continue_merge(&forest, &loop_merges, &b.name, &t, &f)
                 {
                     cont
+                // both arms below just skip a bare exit: one condition keeps them together. The helpers are
+                // read-only predicates, so the short-circuit order (construct_tree_owned last) changes nothing.
                 } else if allow_bare_exit
                     && (bare_loop_exit_branch_with_passthroughs(
                         &sblocks,
@@ -527,11 +529,8 @@ pub(in crate::native) fn structured_plan_inner8(
                         &branch_merges_by_header,
                         &b.name,
                         &f,
-                    ))
+                    ) || construct_tree_owned)
                 {
-                    skipped_bare_exit = true;
-                    continue;
-                } else if construct_tree_owned && allow_bare_exit {
                     skipped_bare_exit = true;
                     continue;
                 } else {

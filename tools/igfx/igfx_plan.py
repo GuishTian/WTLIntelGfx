@@ -49,10 +49,13 @@ def preferred_timing(edid):
     preferred), drm_mode_sort's order - largest area, then highest clock; the base DTD wins a tie because it is listed
     first. Measured on 21 recorded laptops: high-refresh eDP panels flag a DisplayID mode with the DTD's totals and a
     faster clock, and its sync polarity is the one Linux programs."""
+    nblocks = len(edid) // 128
+    if not nblocks:
+        raise ValueError("EDID too short: no complete 128-byte base block (%d bytes)" % len(edid))
     cands = []
     if edid[54] | edid[55]:
         cands.append(_dtd(edid[54:72]))
-    for blk in range(1, len(edid) // 128):
+    for blk in range(1, nblocks):
         b = edid[blk * 128:(blk + 1) * 128]
         if b[0] != 0x70:
             continue
@@ -75,12 +78,17 @@ def preferred_timing(edid):
 
 
 def vbt_blocks(vbt):
-    """BDB blocks of a Video BIOS Table (Linux intel_vbt_defs.h layout): {block id: bytes}."""
+    """BDB blocks of a Video BIOS Table (Linux intel_vbt_defs.h layout): {block id: bytes}. Raises ValueError when
+    the table is truncated."""
     if vbt[:4] != b"$VBT":
         raise ValueError("no $VBT signature")
+    if len(vbt) < 0x20:
+        raise ValueError("truncated VBT header")
     bdb = struct.unpack_from("<I", vbt, 0x1C)[0]
+    if bdb + 22 > len(vbt):
+        raise ValueError("BDB header outside the VBT")
     ver, hsz, bsz = struct.unpack_from("<HHH", vbt, bdb + 16)
-    p, end, out = bdb + hsz, bdb + bsz, {"version": ver}
+    p, end, out = bdb + hsz, min(bdb + bsz, len(vbt)), {"version": ver}
     while p + 3 <= end:
         bid, size = vbt[p], struct.unpack_from("<H", vbt, p + 1)[0]
         out[bid] = vbt[p + 3:p + 3 + size]
@@ -92,19 +100,25 @@ def vbt_panel(vbt, edid):
     """The eDP panel's power sequence (100 us units) and backlight PWM frequency from the VBT, picked the way Linux does:
     BDB_LVDS_OPTIONS.panel_type, or 255 = the entry whose PnP id matches the EDID's (bytes 8..17), else entry 0."""
     b = vbt_blocks(vbt)
-    pt = b[40][0] if 40 in b else 0
+    if 27 not in b:
+        raise ValueError("no BDB_EDP block")
+    pt = b[40][0] if b.get(40) else 0
     if pt == 0xFF:
         lfp = b.get(42, b"")
         i = lfp.find(edid[8:18])
-        pt = i // (len(lfp) // 16) if i >= 0 else 0
+        n = len(lfp) // 16
+        pt = i // n if i >= 0 and n else 0
+    if pt * 10 + 10 > len(b[27]):
+        raise ValueError("panel type %d outside the BDB_EDP power sequences" % pt)
     t1_t3, t8, t9, t10, t11_t12 = struct.unpack_from("<5H", b[27], pt * 10)
     hz = None
-    if 43 in b:
+    if b.get(43):
         esz = b[43][0]
-        hz = struct.unpack_from("<H", b[43], 1 + pt * esz + 1)[0]
+        if esz and 1 + pt * esz + 3 <= len(b[43]):
+            hz = struct.unpack_from("<H", b[43], 1 + pt * esz + 1)[0]
     # BDB_EDP.edp_max_port_link_rate[panel_type] (VBT 244+, byte 780), Linux units x20 = 10 kbps; 0 = no cap
     cap = 0
-    if b["version"] >= 244 and len(b[27]) >= 812:
+    if b["version"] >= 244 and 780 + 2 * pt + 2 <= len(b[27]):
         cap = struct.unpack_from("<H", b[27], 780 + 2 * pt)[0] * 20 // 100
     return {"panel_type": pt, "t1_t3": t1_t3, "t8": t8, "t9": t9, "t10": t10, "t11_t12": t11_t12, "pwm_hz": hz,
             "max_link_rate": cap}
@@ -119,7 +133,7 @@ def panel_plan(p, display_version):
     """Panel power + backlight registers. Backlight on/off delays are done in software, so their fields hold 1."""
     regs = {"PP_ON_DELAYS": p["t1_t3"] << 16 | 1,
             "PP_OFF_DELAYS": p["t10"] << 16 | 1,
-            "PP_CYCLE": p["t11_t12"] // 1000 + 1}      # PP_CONTROL bits 8:4, in 100 ms units, rounded up past the delay
+            "PP_CYCLE": (p["t11_t12"] + 999) // 1000 + 1}  # PP_CONTROL bits 8:4, in 100 ms units, rounded up past the delay
     if p["pwm_hz"]:
         regs["BLC_PWM_PCH_CTL2"] = round(rawclk_hz(display_version) / p["pwm_hz"])
     return regs
@@ -133,8 +147,11 @@ DP_EDP_14 = 0x03
 def edid_modes(edid):
     """(pixel clock kHz, hactive) for every timing the panel lists: base DTDs, CTA DTDs, DisplayID type I (10 kHz) and
     type VII (1 kHz) timings. eDP high-refresh modes usually live only in the DisplayID extension."""
+    nblocks = len(edid) // 128
+    if not nblocks:
+        raise ValueError("EDID too short: no complete 128-byte base block (%d bytes)" % len(edid))
     out = []
-    for blk in range(len(edid) // 128):
+    for blk in range(nblocks):
         b = edid[blk * 128:(blk + 1) * 128]
         offs = [54, 72, 90, 108] if blk == 0 else (list(range(b[2], 110, 18)) if b[0] == 0x02 and b[2] >= 4 else [])
         for o in offs:
@@ -155,6 +172,8 @@ def edid_modes(edid):
 
 def edid_bpp(edid):
     """EDID 1.4 digital bit depth x3, else 24 (Linux uses display_info.bpc; 0 = undefined -> 8 bpc here)."""
+    if len(edid) < 128:
+        raise ValueError("EDID too short: no complete 128-byte base block (%d bytes)" % len(edid))
     if edid[18:20] >= b"\x01\x04" and edid[20] & 0x80:
         bpc = {1: 6, 2: 8, 3: 10, 4: 12, 5: 14, 6: 16}.get((edid[20] >> 4) & 7)
         if bpc:

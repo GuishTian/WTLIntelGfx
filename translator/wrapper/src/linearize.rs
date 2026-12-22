@@ -63,11 +63,13 @@ fn rewrite(m: &mut Module) -> Result<(), &'static str> {
     for f in &m.functions { for b in &f.blocks { for i in &b.instructions {
         if i.class.opcode == Op::AccessChain || i.class.opcode == Op::InBoundsAccessChain {
             let base = i.operands.first().and_then(idr);
-            if base.is_some() && (base == lid || base == gid) {
-                if i.operands.len() != 2 { return Err("multi-index chain into an id builtin"); }
-                let c = i.operands.get(1).and_then(idr).and_then(|c| const_u32(c)).ok_or("non-constant component index")?;
-                if c > 2 { return Err("component index out of range"); }
-                chain.insert(i.result_id.unwrap(), (base.unwrap(), c));
+            if let Some(base) = base {
+                if lid == Some(base) || gid == Some(base) {
+                    if i.operands.len() != 2 { return Err("multi-index chain into an id builtin"); }
+                    let c = i.operands.get(1).and_then(idr).and_then(const_u32).ok_or("non-constant component index")?;
+                    if c > 2 { return Err("component index out of range"); }
+                    chain.insert(i.result_id.unwrap(), (base, c));
+                }
             }
         }
     }}}

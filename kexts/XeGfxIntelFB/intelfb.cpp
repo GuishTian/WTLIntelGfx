@@ -142,16 +142,35 @@ static uint32_t xifbMeasureHz()
 static uint32_t xifbSnapHz(const uint8_t *e, int len, uint32_t meas)
 {
     uint32_t best = meas, bd = ~0u;
+    auto note = [&](uint32_t clk_khz, uint32_t ht, uint32_t hb, uint32_t vt, uint32_t vb) {
+        uint64_t tot = (uint64_t)(ht + hb) * (vt + vb);
+        if (!clk_khz || !tot) return;
+        uint32_t hz = (uint32_t)(((uint64_t)clk_khz * 1000u << 16) / tot), d0 = hz > meas ? hz - meas : meas - hz;
+        if (d0 < bd) { bd = d0; best = hz; }
+    };
     auto dtd = [&](const uint8_t *d) {
-        uint32_t clk = (d[0] | d[1] << 8) * 10000u; if (!clk) return;
+        uint32_t clk = d[0] | d[1] << 8; if (!clk) return;
         uint32_t ht = d[2] | (d[4] & 0xf0) << 4, hb = d[3] | (d[4] & 0x0f) << 8;
         uint32_t vt = d[5] | (d[7] & 0xf0) << 4, vb = d[6] | (d[7] & 0x0f) << 8;
-        uint64_t tot = (uint64_t)(ht + hb) * (vt + vb); if (!tot) return;
-        uint32_t hz = (uint32_t)(((uint64_t)clk << 16) / tot), d0 = hz > meas ? hz - meas : meas - hz;
-        if (d0 < bd) { bd = d0; best = hz; }
+        note(clk * 10u, ht, hb, vt, vb);    // DTD pixel clock is in 10 kHz
     };
     for (int i = 0; i < 4; i++) dtd(e + 54 + 18 * i);
     if (len >= 256 && e[128] == 0x02) for (int o = e[130]; o >= 4 && o + 18 <= 127; o += 18) dtd(e + 128 + o);
+    // DisplayID block: type I (10 kHz clock) and type VII (1 kHz) detailed timings, 20 bytes each
+    if (len >= 256 && e[128] == 0x70) {
+        const uint8_t *b = e + 128;
+        for (int p = 5; p + 3 <= 5 + b[2] && p + 3 < 128; p += 3 + b[p + 2]) {
+            if (b[p] != 0x03 && b[p] != 0x22) continue;
+            int end = p + 3 + b[p + 2]; if (end > 128) end = 128;
+            for (int q = p + 3; q + 20 <= end; q += 20) {
+                const uint8_t *d = b + q;
+                uint32_t clk = (d[0] | d[1] << 8 | d[2] << 16) + 1;
+                uint32_t ha = (d[4] | d[5] << 8) + 1, hb = (d[6] | d[7] << 8) + 1;
+                uint32_t va = (d[12] | d[13] << 8) + 1, vb = (d[14] | d[15] << 8) + 1;
+                note(clk * (b[p] == 0x03 ? 10u : 1u), ha, hb, va, vb);
+            }
+        }
+    }
     return (meas && bd > meas / 50) ? meas : best;    // more than 2 % off: keep the measurement
 }
 

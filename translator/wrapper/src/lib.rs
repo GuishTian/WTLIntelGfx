@@ -14,8 +14,10 @@ thread_local! {
     };
 }
 
+/// # Safety
+/// `lens` must be null or point to `count` readable `u32` values.
 #[no_mangle]
-pub extern "C" fn nvmtl_translate_set_threadgroup_lengths(lens: *const u32, count: u32) {
+pub unsafe extern "C" fn nvmtl_translate_set_threadgroup_lengths(lens: *const u32, count: u32) {
     let n = if lens.is_null() { 0 } else { (count as usize).min(NVMTL_TG_MAX) };
     TG_LEN.with(|storage| {
         let mut lengths = storage.borrow_mut();
@@ -132,8 +134,12 @@ fn translate_one_as_written(ll: &str, st: Stage) -> Result<Vec<u8>, String> {
     metal2vulkan::translate_native_no_retry_constructed_with_options(ll, st, apply_tg(metal2vulkan::passes::TransformOptions::default()))
 }
 
+/// # Safety
+/// `ll` and `stage` must be null-terminated C strings, `out` and `out_len` valid for writes, and `err` null or
+/// pointing to `err_len` writable bytes. A successful call hands ownership of `*out` (with `*out_len`) to the caller,
+/// which must release it with `nvmtl_translate_free`.
 #[no_mangle]
-pub extern "C" fn nvmtl_translate(
+pub unsafe extern "C" fn nvmtl_translate(
     ll: *const c_char, stage: *const c_char, out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
 ) -> i32 {
@@ -175,13 +181,20 @@ fn dump_failed(ll: &str, st: Stage, e: &str) {
     }
 }
 
+/// # Safety
+/// `p` must be null or a pointer returned by one of the translate functions together with its exact length, and must
+/// not be freed twice.
 #[no_mangle]
-pub extern "C" fn nvmtl_translate_free(p: *mut u8, len: usize) {
-    if !p.is_null() { unsafe { drop(Box::from_raw(std::slice::from_raw_parts_mut(p, len))); } }
+pub unsafe extern "C" fn nvmtl_translate_free(p: *mut u8, len: usize) {
+    if !p.is_null() { unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len))); } }
 }
 
+/// # Safety
+/// `ll` must be a null-terminated C string, `out` and `out_len` valid for writes, and `err` null or pointing to
+/// `err_len` writable bytes. A successful call hands ownership of `*out` (with `*out_len`) to the caller, which must
+/// release it with `nvmtl_translate_free`.
 #[no_mangle]
-pub extern "C" fn nvmtl_visible_refs(
+pub unsafe extern "C" fn nvmtl_visible_refs(
     ll: *const c_char, out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
 ) -> i32 {
     let set_err = |msg: &str| unsafe {
@@ -204,8 +217,13 @@ pub extern "C" fn nvmtl_visible_refs(
     0
 }
 
+/// # Safety
+/// `ll` and `stage` must be null-terminated C strings; `syms` and `mods` must point to `n` readable pointers each
+/// (ignored when `n` is 0), every one of which is a null-terminated C string; `out` and `out_len` must be valid for
+/// writes, and `err` null or pointing to `err_len` writable bytes. A successful call hands ownership of `*out` (with
+/// `*out_len`) to the caller, which must release it with `nvmtl_translate_free`.
 #[no_mangle]
-pub extern "C" fn nvmtl_link_visible(
+pub unsafe extern "C" fn nvmtl_link_visible(
     ll: *const c_char, stage: *const c_char,
     syms: *const *const c_char, mods: *const *const c_char, n: usize,
     out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
@@ -243,8 +261,13 @@ pub extern "C" fn nvmtl_link_visible(
     0
 }
 
+/// # Safety
+/// `ll` must be a null-terminated C string; `mods` must point to `n` readable pointers (ignored when `n` is 0), every
+/// one of which is a null-terminated C string; `out` and `out_len` must be valid for writes, and `err` null or pointing
+/// to `err_len` writable bytes. A successful call hands ownership of `*out` (with `*out_len`) to the caller, which must
+/// release it with `nvmtl_translate_free`.
 #[no_mangle]
-pub extern "C" fn nvmtl_link_externs(
+pub unsafe extern "C" fn nvmtl_link_externs(
     ll: *const c_char, mods: *const *const c_char, n: usize,
     out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
 ) -> i32 {
@@ -274,8 +297,13 @@ pub extern "C" fn nvmtl_link_externs(
     0
 }
 
+/// # Safety
+/// `ll` and `entry` must be null-terminated C strings; `out_k`, `out_k_len`, `out_v`, `out_v_len` and `layout` (7
+/// `u32` values) must be valid for writes, and `err` null or pointing to `err_len` writable bytes. A successful call
+/// hands ownership of `*out_k` and `*out_v` (with their lengths) to the caller, which must release them with
+/// `nvmtl_translate_free`.
 #[no_mangle]
-pub extern "C" fn nvmtl_lower_mesh(
+pub unsafe extern "C" fn nvmtl_lower_mesh(
     ll: *const c_char, entry: *const c_char,
     out_k: *mut *mut u8, out_k_len: *mut usize, out_v: *mut *mut u8, out_v_len: *mut usize,
     layout: *mut u32, err: *mut c_char, err_len: usize,
@@ -305,8 +333,13 @@ pub extern "C" fn nvmtl_lower_mesh(
     0
 }
 
+/// # Safety
+/// `obj_ll`, `obj_entry`, `ll` and `entry` must be null-terminated C strings; `out_o`, `out_o_len`, `out_k`,
+/// `out_k_len`, `out_v`, `out_v_len` and `layout` (9 `u32` values) must be valid for writes, and `err` null or
+/// pointing to `err_len` writable bytes. A successful call hands ownership of `*out_o`, `*out_k` and `*out_v` (with
+/// their lengths) to the caller, which must release them with `nvmtl_translate_free`.
 #[no_mangle]
-pub extern "C" fn nvmtl_lower_mesh2(
+pub unsafe extern "C" fn nvmtl_lower_mesh2(
     obj_ll: *const c_char, obj_entry: *const c_char, ll: *const c_char, entry: *const c_char,
     mode: u32, cap: u32,
     out_o: *mut *mut u8, out_o_len: *mut usize,
@@ -368,8 +401,13 @@ pub extern "C" fn nvmtl_lower_mesh2(
     0
 }
 
+/// # Safety
+/// `ll` and `stage` must be null-terminated C strings; `refs`/`ref_mods` must point to `nref` readable pointers each and
+/// `cands`/`cand_mods` to `ncand`, every one of which is a null-terminated C string; `out` and `out_len` must be valid
+/// for writes, and `err` null or pointing to `err_len` writable bytes. A successful call hands ownership of `*out`
+/// (with `*out_len`) to the caller, which must release it with `nvmtl_translate_free`.
 #[no_mangle]
-pub extern "C" fn nvmtl_link_runtime(
+pub unsafe extern "C" fn nvmtl_link_runtime(
     ll: *const c_char, stage: *const c_char,
     refs: *const *const c_char, ref_mods: *const *const c_char, nref: usize,
     cands: *const *const c_char, cand_mods: *const *const c_char, ncand: usize,
@@ -418,8 +456,13 @@ pub extern "C" fn nvmtl_link_runtime(
     0
 }
 
+/// # Safety
+/// `ll` and `stage` must be null-terminated C strings; `indices`, `sizes` and `payloads` must point to `n` readable
+/// entries each and every payload must be readable for its `sizes[i]` bytes; `out` and `out_len` must be valid for
+/// writes, and `err` null or pointing to `err_len` writable bytes. A successful call hands ownership of `*out` (with
+/// `*out_len`) to the caller, which must release it with `nvmtl_translate_free`.
 #[no_mangle]
-pub extern "C" fn nvmtl_translate_fc(
+pub unsafe extern "C" fn nvmtl_translate_fc(
     ll: *const c_char, stage: *const c_char,
     indices: *const u32, sizes: *const u32, payloads: *const *const u8, n: usize,
     out: *mut *mut u8, out_len: *mut usize,
@@ -478,8 +521,12 @@ pub extern "C" fn nvmtl_translate_fc(
     }
 }
 
+/// # Safety
+/// `ll` and `stage` must be null-terminated C strings; `out` and `out_len` must be valid for writes, and `err` null or
+/// pointing to `err_len` writable bytes. A successful call hands ownership of `*out` (with `*out_len`) to the caller,
+/// which must release it with `nvmtl_translate_free`.
 #[no_mangle]
-pub extern "C" fn nvmtl_reflect(
+pub unsafe extern "C" fn nvmtl_reflect(
     ll: *const c_char, stage: *const c_char,
     out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
@@ -509,8 +556,13 @@ pub extern "C" fn nvmtl_reflect(
     0
 }
 
+/// # Safety
+/// `ll` and `stage` must be null-terminated C strings; `indices`, `sizes` and `payloads` must point to `n` readable
+/// entries each and every payload must be readable for its `sizes[i]` bytes; `out` and `out_len` must be valid for
+/// writes, and `err` null or pointing to `err_len` writable bytes. A successful call hands ownership of `*out` (with
+/// `*out_len`) to the caller, which must release it with `nvmtl_translate_free`.
 #[no_mangle]
-pub extern "C" fn nvmtl_reflect_fc(
+pub unsafe extern "C" fn nvmtl_reflect_fc(
     ll: *const c_char, stage: *const c_char,
     indices: *const u32, sizes: *const u32, payloads: *const *const u8, n: usize,
     out: *mut *mut u8, out_len: *mut usize,
@@ -560,6 +612,19 @@ mod align_guard;
 mod table_ubo;
 mod g2_inline;
 mod linearize;
+
+/// A file from the external test corpus (`$HOME/nvmtl-tests`, not part of this repo). The test skips when it is
+/// absent, so a clean checkout still runs the rest.
+#[cfg(test)]
+fn nvmtl_test_fixture(rel: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let path = std::path::Path::new(&home).join("nvmtl-tests").join(rel);
+    if !path.exists() {
+        eprintln!("SKIP: fixture {} not found", path.display());
+        return None;
+    }
+    Some(path)
+}
 
 #[cfg(test)]
 mod gl_translation_tests {
@@ -624,6 +689,10 @@ mod storage_caps_tests {
         assert_eq!(differ_bad,0,"the formatless state turned a VALID module INVALID");
     }
 }
+/// # Safety
+/// `data` must point to `len` readable bytes; `out` and `out_len` must be valid for writes, and `err` null or pointing
+/// to `err_len` writable bytes. A successful call hands ownership of `*out` (with `*out_len`) to the caller, which must
+/// release it with `nvmtl_translate_free`.
 #[no_mangle]
 pub unsafe extern "C" fn nvmtl_lower_buffer_addresses(
     data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize,
@@ -635,6 +704,10 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses(
         Err(e) => { if !err.is_null() && err_len>0 { let n=e.len().min(err_len-1); std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n); *err.add(n)=0; } -1 }
     }
 }
+/// # Safety
+/// `data` must point to `len` readable bytes; `out` and `out_len` must be valid for writes, and `err` null or pointing
+/// to `err_len` writable bytes. A successful call hands ownership of `*out` (with `*out_len`) to the caller, which must
+/// release it with `nvmtl_translate_free`.
 #[no_mangle]
 pub unsafe extern "C" fn nvmtl_table_to_uniform(
     data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize,
@@ -646,6 +719,10 @@ pub unsafe extern "C" fn nvmtl_table_to_uniform(
         Err(e) => { if !err.is_null() && err_len>0 { let n=e.len().min(err_len-1); std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n); *err.add(n)=0; } -1 }
     }
 }
+/// # Safety
+/// `data` must point to `len` readable bytes; `out` and `out_len` must be valid for writes, `info` null or pointing to
+/// 4 writable `u32` values, and `err` null or pointing to `err_len` writable bytes. A successful call hands ownership of
+/// `*out` (with `*out_len`) to the caller, which must release it with `nvmtl_translate_free`.
 #[no_mangle]
 pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_ex(
     data: *const u8, len: usize, flags: u32, out: *mut *mut u8, out_len: *mut usize, info: *mut u32,
@@ -663,6 +740,10 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_ex(
         Err(e) => { if !err.is_null() && err_len>0 { let n=e.len().min(err_len-1); std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n); *err.add(n)=0; } -1 }
     }
 }
+/// # Safety
+/// `data` must point to `len` readable bytes; `out` and `out_len` must be valid for writes, `info` null or pointing to
+/// 5 writable `u32` values, and `err` null or pointing to `err_len` writable bytes. A successful call hands ownership of
+/// `*out` (with `*out_len`) to the caller, which must release it with `nvmtl_translate_free`.
 #[no_mangle]
 pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_g2(
     data: *const u8, len: usize, flags: u32, mask: u32, out: *mut *mut u8, out_len: *mut usize, info: *mut u32,
@@ -682,6 +763,10 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_g2(
         Err(e) => { if !err.is_null() && err_len>0 { let n=e.len().min(err_len-1); std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n); *err.add(n)=0; } -1 }
     }
 }
+/// # Safety
+/// `ll`, `stage` and `json` must be null-terminated C strings; `out` and `out_len` must be valid for writes, and `err`
+/// null or pointing to `err_len` writable bytes. A successful call hands ownership of `*out` (with `*out_len`) to the
+/// caller, which must release it with `nvmtl_translate_free`.
 #[no_mangle]
 pub unsafe extern "C" fn nvmtl_translate_samplers(
     ll:*const c_char, stage:*const c_char, json:*const c_char,
@@ -721,7 +806,8 @@ mod pixel_sampler_checks {
  use spirv_tools::val::Validator;
  #[test]
  fn compositor_pixel_sampler_spirv_validates() {
-  let ll=std::fs::read_to_string("$HOME/nvmtl-tests/k7-diagnostic/GPUPass.ll").unwrap();
+  let Some(path)=nvmtl_test_fixture("k7-diagnostic/GPUPass.ll") else { return; };
+  let ll=std::fs::read_to_string(path).unwrap();
   let ll=std::ffi::CString::new(ll).unwrap();let stage=std::ffi::CString::new("fragment").unwrap();
   for filter in ["Nearest","Linear"] { for gamma in [0u8,4] {
    let state=serde_json::json!({"min_filter":filter,"mag_filter":filter,"mip_filter":"None","address_mode_s":"ClampToEdge","address_mode_t":"ClampToEdge","address_mode_r":"ClampToEdge","coordinates":"Pixel","compare_function":"None","max_anisotropy":1,"lod_min_clamp":0.0,"lod_max_clamp":1000.0,"border_color":"TransparentBlack","reduction":"WeightedAverage","lod_bias":0.0});
@@ -732,21 +818,26 @@ mod pixel_sampler_checks {
    let bytes=unsafe{std::slice::from_raw_parts(out,len)};
    let words:Vec<u32>=bytes.chunks_exact(4).map(|c|u32::from_le_bytes(c.try_into().unwrap())).collect();
    spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2)).validate(&words,None).unwrap();
-   nvmtl_translate_free(out,len);
+   unsafe { nvmtl_translate_free(out,len); }
    println!("PASS compositor {filter} gamma={gamma}: Vulkan 1.2 SPIR-V valid; unused bound sampler filtered");
   }}
  }
 }
 #[cfg(test)]
 mod ca_named_checks {
+ use crate::nvmtl_test_fixture;
  use spirv_tools::val::Validator;
  #[test] fn ca_named_modules_validate() {
+  let mut ran=0;
   for name in ["fixed_vert_lpf_spc","fixed_frag_lpf_cpf"] {
-   let b=std::fs::read(format!("$HOME/nvmtl-tests/k7-diagnostic/named-{name}.spv")).unwrap();
+   let Some(path)=nvmtl_test_fixture(&format!("k7-diagnostic/named-{name}.spv")) else { continue; };
+   ran+=1;
+   let b=std::fs::read(path).unwrap();
    let w:Vec<u32>=b.chunks_exact(4).map(|c|u32::from_le_bytes(c.try_into().unwrap())).collect();
    spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2)).validate(&w,None).unwrap();
    println!("PASS CoreAnimation {name}: named scalar/vector specialization validates");
   }
+  if ran==0 { println!("SKIP ca_named_modules_validate: no fixtures"); }
  }
 }
 
@@ -757,17 +848,17 @@ mod threadgroup_configuration_tests {
 
     #[test]
     fn simultaneous_translations_keep_independent_lengths() {
-        nvmtl_translate_set_threadgroup_lengths(std::ptr::null(), 0);
+        unsafe { nvmtl_translate_set_threadgroup_lengths(std::ptr::null(), 0); }
         let rendezvous = Arc::new(Barrier::new(3));
         let handles = [64u32, 8720].map(|bytes| {
             let rendezvous = Arc::clone(&rendezvous);
             std::thread::spawn(move || {
-                nvmtl_translate_set_threadgroup_lengths(&bytes, 1);
+                unsafe { nvmtl_translate_set_threadgroup_lengths(&bytes, 1); }
                 rendezvous.wait();
                 let actual = threadgroup_lengths();
                 rendezvous.wait();
                 assert_eq!(actual, vec![(0, bytes)]);
-                nvmtl_translate_set_threadgroup_lengths(std::ptr::null(), 0);
+                unsafe { nvmtl_translate_set_threadgroup_lengths(std::ptr::null(), 0); }
                 assert!(threadgroup_lengths().is_empty());
             })
         });
@@ -810,8 +901,8 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
 
     fn workgroup_array_elements_after_sampler_translation(tg_bytes: Option<u32>) -> u32 {
         match tg_bytes {
-            Some(bytes) => nvmtl_translate_set_threadgroup_lengths(&bytes, 1),
-            None => nvmtl_translate_set_threadgroup_lengths(std::ptr::null(), 0),
+            Some(bytes) => unsafe { nvmtl_translate_set_threadgroup_lengths(&bytes, 1) },
+            None => unsafe { nvmtl_translate_set_threadgroup_lengths(std::ptr::null(), 0) },
         }
         let ll = std::ffi::CString::new(SAMPLER_AND_THREADGROUP_KERNEL).unwrap();
         let stage = std::ffi::CString::new("kernel").unwrap();
@@ -820,10 +911,10 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
         let (mut out, mut len) = (std::ptr::null_mut(), 0usize);
         let mut err = [0 as c_char; 2048];
         let rc = unsafe { nvmtl_translate_samplers(ll.as_ptr(), stage.as_ptr(), json.as_ptr(), &mut out, &mut len, err.as_mut_ptr(), err.len()) };
-        nvmtl_translate_set_threadgroup_lengths(std::ptr::null(), 0);
+        unsafe { nvmtl_translate_set_threadgroup_lengths(std::ptr::null(), 0); }
         assert_eq!(rc, 0, "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
         let spv = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
-        nvmtl_translate_free(out, len);
+        unsafe { nvmtl_translate_free(out, len); }
         let module = rspirv::dr::load_bytes(&spv).expect("load spv");
         let constants: std::collections::HashMap<u32, u32> = module.types_global_values.iter()
             .filter(|i| i.class.opcode == rspirv::spirv::Op::Constant)

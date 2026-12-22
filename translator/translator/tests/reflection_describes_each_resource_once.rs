@@ -3,6 +3,20 @@ use metal2vulkan::reflect::{ResourceKind, ShaderReflection};
 use metal2vulkan::translate_sanitized_native_reflected;
 use std::path::{Path, PathBuf};
 
+/// The external validation corpus is not part of this repo: a test that sweeps it skips when the directory is
+/// absent, and still asserts when it exists (even if empty).
+macro_rules! public_fixtures {
+    () => {{
+        let fixtures = public_fixtures();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
+        if fixtures.is_empty() && !root.is_dir() {
+            eprintln!("SKIP: {} not found (external validation corpus)", root.display());
+            return;
+        }
+        fixtures
+    }};
+}
+
 const FRAGMENT_ARGUMENT_BUFFER: &str = r#"target triple = "spirv-unknown-vulkan1.2"
 %Args = type <{ %"struct.metal::texture2d", ptr addrspace(1) }>
 %"struct.metal::texture2d" = type { ptr addrspace(1) }
@@ -84,7 +98,7 @@ fn a_fragment_argument_buffer_reports_each_resident_once() {
 fn every_public_fixture_reports_each_resource_once() {
     let mut checked = 0;
     let mut reported = 0;
-    for path in public_fixtures() {
+    for path in public_fixtures!() {
         let source = std::fs::read_to_string(&path).expect("read fixture");
         let label = path
             .file_name()
@@ -161,8 +175,11 @@ fn stage_of(source: &str) -> Option<Stage> {
 
 fn public_fixtures() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
-    let mut paths = std::fs::read_dir(&root)
-        .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        eprintln!("SKIP: {} not found (external validation corpus)", root.display());
+        return Vec::new();
+    };
+    let mut paths = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "ll"))

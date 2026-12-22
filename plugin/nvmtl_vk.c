@@ -227,7 +227,9 @@ static int g_mutable;
 static int g_mutable_layout;
 static PFN_vkCreateBufferView pvkCreateBufferView; static PFN_vkDestroyBufferView pvkDestroyBufferView;
 static void *g_dummyTexAlias, *g_dummyTexView;
+static int g_dummyTexStorage;   /* the texel dummy's format also carries STORAGE_TEXEL_BUFFER descriptors */
 static void nvmtl_spirv_texel_mask(const void *p, size_t n, uint64_t out[4]);
+static void nvmtl_heap_init_dummies(void);
 static int g_host_import; static size_t g_host_align;
 static int g_linmod;
 static PFN_vkGetMemoryHostPointerPropertiesEXT pvkGetMemoryHostPointerPropertiesEXT;
@@ -2235,6 +2237,7 @@ static unsigned              g_peak_sets, g_peak_fbs;
 static nvk_buffer            g_dummyBuf;
 static nvk_image             g_dummyImg;
 static nvk_image *nvmtl_view_image(const void *view);   /* view -> image registry, defined with the view create/destroy */
+static void nvmtl_view_image_remove(void *view);
 #define NVMTL_BINDLESS_SLOTS      131072
 #define NVMTL_BINDLESS_QUARANTINE 1024
 #define NVMTL_BINDLESS_SAMPLER_SLOTS 2048   /* the translator's reflect::BINDLESS_SAMPLER_SLOTS; slot 0 stays the dummy */
@@ -2243,6 +2246,15 @@ static int g_heap_sampler_binding;   /* 1 = binding 1 holds samplers (NVMTL_ARGB
 static pthread_mutex_t g_heap_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_heap_next = 1;
 static uint32_t g_heap_fifo[NVMTL_BINDLESS_SLOTS]; static uint32_t g_heap_fifo_head, g_heap_fifo_n, g_heap_live;
+#define NVMTL_HEAP_ENTRIES 5
+/* The descriptor count each heap binding was actually created with (0 = the fallback loop dropped it): binding 2
+   gets at most a quarter of the device's update-after-bind storage images, 3 and 4 get 64 and 4. */
+static uint32_t g_heap_binding_count[NVMTL_HEAP_ENTRIES];
+/* The slot space of the non-sampled heap bindings. Binding 0 keeps the g_heap_* globals above so the sampled
+   allocation order, FIFO and quarantine stay exactly as they were. Slot 0 stays unwritten (the dummy), so 0
+   still means "no slot". */
+typedef struct { uint32_t next, head, n, live, cap; uint32_t *fifo; } nvmtl_heap_space;
+static nvmtl_heap_space g_heap_space[NVMTL_HEAP_ENTRIES];
 
 static nvk_image             g_dummyStex;
 static VkSampler             g_dummySampler;
@@ -2469,8 +2481,9 @@ static int ensure_descriptors_locked(void)
         nvlog("vk: NO storage dummy image (RGBA8 storage refused) — a declared-but-unbound storage texture stays unwritten");
         g_dummyStex.view = NULL;
     }
-    if (g_mutable && nvmtl_vk_texel_view_create(&g_dummyBuf, 0, 256, VK_FORMAT_R8G8B8A8_UNORM, 1, &g_dummyTexAlias, &g_dummyTexView, NULL)) {
+    if (g_mutable && nvmtl_vk_texel_view_create(&g_dummyBuf, 0, 256, VK_FORMAT_R8G8B8A8_UNORM, 1, &g_dummyTexAlias, &g_dummyTexView, &g_dummyTexStorage)) {
         nvlog("vk: par3 NO texel dummy — texture buffers are turned OFF for this process (the layout stays mutable)"); g_mutable = 0; }
+    if (g_dummyTexView && !g_dummyTexStorage) nvlog("vk: the texel dummy is not storage-capable — storage texel buffers get no heap slot");
     // <wtl>
     /* The sampler a shader gets at a slot nothing was bound to. A Metal constexpr sampler defaults to mip_filter::none,
      * so this one reads level 0 only: with maxLod unclamped it picked a mip level, and CoreAnimation's Dock badge digit (a
@@ -2487,29 +2500,70 @@ static int ensure_descriptors_locked(void)
         // buffer holds is read as the slot in the low word of its gpuResourceID, nvmtl_vk_bindless_sampler_slot)
         // NVMTL_NO_ARGBUF_SAMPLERS=1 leaves the sampler binding out. A device that refuses the two-binding heap gets the
         // one-binding heap (below), never none: a heap that fails to create turns every bindless texture off.
-        const char *nas = getenv("NVMTL_NO_ARGBUF_SAMPLERS"); uint32_t hnb = (nas && nas[0] == '1') ? 1u : 2u;
-        const VkDescriptorBindingFlags hfs[2] = { hf, hf };
+        const char *nas = getenv("NVMTL_NO_ARGBUF_SAMPLERS"); uint32_t hnb = 0;
+        VkDescriptorBindingFlags hfs[NVMTL_HEAP_ENTRIES];
         VkDescriptorSetLayoutBindingFlagsCreateInfo hfi = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, NULL, hnb, hfs };
-        VkDescriptorSetLayoutBinding hb[2] = { { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, NVMTL_BINDLESS_SLOTS, VK_SHADER_STAGE_ALL, NULL },
-                                               { 1, VK_DESCRIPTOR_TYPE_SAMPLER, NVMTL_BINDLESS_SAMPLER_SLOTS, VK_SHADER_STAGE_ALL, NULL } };
+        VkDescriptorSetLayoutBinding hb[NVMTL_HEAP_ENTRIES];
         VkDescriptorSetLayoutCreateInfo hli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &hfi,
                                                 VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, hnb, hb };
-        VkDescriptorPoolSize hs[2] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, NVMTL_BINDLESS_SLOTS }, { VK_DESCRIPTOR_TYPE_SAMPLER, NVMTL_BINDLESS_SAMPLER_SLOTS } };
+        VkDescriptorPoolSize hs[NVMTL_HEAP_ENTRIES];
+        /* The heap's bindings in the translator's order (reflect.rs BINDLESS_*_BINDING); the fallback loop drops them
+         * from the tail, so the least essential entry is last. The translator asks for NVMTL_BINDLESS_SLOTS (131072) per binding; the counts below say how much of that the device allows. */
+        /* Storage images: a quarter of the device's update-after-bind set limit (the heap shares that budget with
+         * the other descriptor sets, so a quarter leaves the driver headroom), capped at the translator's ask.
+         * This header has no update-after-bind texel-buffer fields in any properties struct, so those keep the
+         * Vulkan guaranteed set minima (uniform texel buffers >= 64, storage texel buffers >= 4). */
+        VkPhysicalDeviceDescriptorIndexingProperties hdip = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES, NULL };
+        VkPhysicalDeviceProperties2 hpp2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &hdip };
+        pvkGetPhysicalDeviceProperties2(g_pdev, &hpp2);
+        const uint32_t heap_si_limit = hdip.maxDescriptorSetUpdateAfterBindStorageImages / 4;
+        uint32_t heap_slots[3] = {
+            heap_si_limit < NVMTL_BINDLESS_SLOTS ? heap_si_limit : NVMTL_BINDLESS_SLOTS,
+            64u,
+            4u,
+        };
+        if (heap_slots[0] == 0) heap_slots[0] = 4;
+        const struct { uint32_t binding; VkDescriptorType type; uint32_t count; } heap_entries[NVMTL_HEAP_ENTRIES] = {
+            { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, NVMTL_BINDLESS_SLOTS },
+            { 1, VK_DESCRIPTOR_TYPE_SAMPLER, NVMTL_BINDLESS_SAMPLER_SLOTS },
+            { 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, heap_slots[0] },
+            { 3, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, heap_slots[1] },
+            { 4, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, heap_slots[2] },
+        };
+        /* Retry with fewer heap bindings when the device refuses the full heap: drop 4, 3, 2, then the sampler.
+         * Binding 0 (sampled images) is the heap itself and is never dropped; if the device refuses even that,
+         * hnb ends 0 and the no-heap path below turns bindless off explicitly. */
+        static const uint32_t heap_drop_order[] = { 4, 3, 2, 1 };
+        uint32_t hdropped = 0;
+        int hsampler = 0;
         VkDescriptorPoolCreateInfo hpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL,
-                                           VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, 1, hnb, hs };
+                                           VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, 1, 0, hs };
         VkDescriptorSetLayout hl = VK_NULL_HANDLE; VkDescriptorPool hp = VK_NULL_HANDLE; VkDescriptorSet hset = VK_NULL_HANDLE;
         VkResult hr = VK_ERROR_UNKNOWN;
         for (;;) {
+            hnb = 0; hsampler = 0;
+            for (uint32_t i = 0; i < NVMTL_HEAP_ENTRIES; i++) {
+                int dropped = i == 1 && nas && nas[0] == '1';   /* NVMTL_NO_ARGBUF_SAMPLERS leaves the sampler binding out */
+                for (uint32_t d = 0; d < hdropped; d++) if (heap_drop_order[d] == i) dropped = 1;
+                if (dropped) continue;
+                hfs[hnb] = hf;
+                hb[hnb] = (VkDescriptorSetLayoutBinding){ heap_entries[i].binding, heap_entries[i].type, heap_entries[i].count, VK_SHADER_STAGE_ALL, NULL };
+                hs[hnb] = (VkDescriptorPoolSize){ heap_entries[i].type, heap_entries[i].count };
+                if (i == 1) hsampler = 1;
+                hnb++;
+            }
             hfi.bindingCount = hli.bindingCount = hpi.poolSizeCount = hnb;
             hr = pvkCreateDescriptorSetLayout(g_dev, &hli, NULL, &hl);
             if (hr == VK_SUCCESS) hr = pvkCreateDescriptorPool(g_dev, &hpi, NULL, &hp);
             if (hr == VK_SUCCESS) { VkDescriptorSetAllocateInfo hai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, hp, 1, &hl };
                                     hr = pvkAllocateDescriptorSets(g_dev, &hai, &hset); }
-            if (hr == VK_SUCCESS || hnb == 1) break;
-            nvlog("vk: BINDLESS heap with the sampler binding refused (vk result %d) - the texture-only heap instead; argument-buffer samplers read the default", (int)hr);
+            if (hr == VK_SUCCESS) { for (uint32_t i = 0; i < hnb; i++) g_heap_binding_count[hb[i].binding] = hb[i].descriptorCount; break; }
+            if (hdropped >= sizeof heap_drop_order / sizeof *heap_drop_order) { hnb = 0; break; }
+            nvlog("vk: BINDLESS heap refused (vk result %d) - dropping binding %u and retrying", (int)hr, heap_drop_order[hdropped]);
             if (hp) { pvkDestroyDescriptorPool(g_dev, hp, NULL); hp = VK_NULL_HANDLE; }
             if (hl) { pvkDestroyDescriptorSetLayout(g_dev, hl, NULL); hl = VK_NULL_HANDLE; }
-            hset = VK_NULL_HANDLE; hnb = 1;
+            hset = VK_NULL_HANDLE;
+            hdropped++;
         }
         VkDescriptorImageInfo *fill = hr == VK_SUCCESS ? (VkDescriptorImageInfo *)malloc(sizeof *fill * NVMTL_BINDLESS_SLOTS) : NULL;
         if (fill && g_dummyImg.view) {
@@ -2523,8 +2577,9 @@ static int ensure_descriptors_locked(void)
                 sfill[k] = (VkDescriptorImageInfo){ (VkSampler)g_dummySampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
             VkWriteDescriptorSet sw = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, hset, 1, 0, NVMTL_BINDLESS_SAMPLER_SLOTS,
                                         VK_DESCRIPTOR_TYPE_SAMPLER, sfill, NULL, NULL };
-            if (hnb == 2) { pvkUpdateDescriptorSets(g_dev, 1, &sw, 0, NULL); g_heap_sampler_binding = 1; }
+            if (hsampler) { pvkUpdateDescriptorSets(g_dev, 1, &sw, 0, NULL); g_heap_sampler_binding = 1; }
             g_heapLayout = hl; g_heapPool = hp; g_heapSet = hset;
+            nvmtl_heap_init_dummies();
             nvlog("vk: BINDLESS heap ready - set 2, %d sampled images, every slot the dummy until a texture asks for its gpuResourceID", NVMTL_BINDLESS_SLOTS);
         } else {
             nvlog("vk: BINDLESS heap NOT created (vk result %d, fill %s) - gpuResourceID stays a lookup token, a runtime-indexed texture reads element 0",
@@ -2548,11 +2603,52 @@ static int ensure_descriptors(void) {
     return result;
 }
 
-static void nvmtl_heap_write_locked(uint32_t slot, void *view)
+// What a heap slot holds. A slot is keyed by kind AND handle: the same VkImageView is a sampled image to binding 0
+// and a storage image to binding 2, and a VkBufferView is a different object from an image view that once had its
+// address. The heap bindings follow the translator's order (reflect.rs BINDLESS_*_BINDING): 0 sampled images,
+// 1 samplers, 2 storage images, 3 uniform texel buffers, 4 storage texel buffers.
+enum { NVMTL_BL_SAMPLED_IMAGE = 1, NVMTL_BL_STORAGE_IMAGE, NVMTL_BL_UNIFORM_TEXEL, NVMTL_BL_STORAGE_TEXEL };
+struct nvmtl_slot_key { uint8_t kind; const void *handle; };
+// The heap binding each kind is written to (heap_entries below): 0 sampled images, 2 storage images,
+// 3 uniform texel buffers, 4 storage texel buffers.
+static uint32_t nvmtl_bl_binding(uint8_t kind)
 {
-    VkDescriptorImageInfo ii = { VK_NULL_HANDLE, (VkImageView)view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_heapSet, 0, slot, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii, NULL, NULL };
+    switch (kind) { case NVMTL_BL_STORAGE_IMAGE: return 2; case NVMTL_BL_UNIFORM_TEXEL: return 3; case NVMTL_BL_STORAGE_TEXEL: return 4; default: return 0; }
+}
+// The write for each kind, as the direct (set 0) writes do it. Bindings 2-4 were created with smaller counts than
+// binding 0 (heap_slots: update-after-bind storage images / 64 / 4) and may have been dropped, so a caller that wires
+// the storage and texel kinds must bound its slot by that binding's count, not by NVMTL_BINDLESS_SLOTS.
+static void nvmtl_heap_write_kind_locked(uint32_t slot, uint8_t kind, void *handle)
+{
+    if (!g_heapSet || !handle || slot >= NVMTL_BINDLESS_SLOTS) return;
+    VkDescriptorImageInfo ii = { VK_NULL_HANDLE, (VkImageView)handle, VK_IMAGE_LAYOUT_GENERAL };
+    VkBufferView tv = (VkBufferView)handle;
+    VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_heapSet, 0, slot, 1, 0, NULL, NULL, NULL };
+    switch (kind) {
+    case NVMTL_BL_SAMPLED_IMAGE:
+        ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; w.pImageInfo = &ii; break;
+    case NVMTL_BL_STORAGE_IMAGE:
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; w.pImageInfo = &ii; break;
+    case NVMTL_BL_UNIFORM_TEXEL:
+        w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER; w.pTexelBufferView = &tv; break;
+    case NVMTL_BL_STORAGE_TEXEL:
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER; w.pTexelBufferView = &tv; break;
+    default: return;
+    }
+    w.dstBinding = nvmtl_bl_binding(kind);
     pvkUpdateDescriptorSets(g_dev, 1, &w, 0, NULL);
+}
+static void nvmtl_heap_write_locked(uint32_t slot, void *view) { nvmtl_heap_write_kind_locked(slot, NVMTL_BL_SAMPLED_IMAGE, view); }
+// Slot 0 is the "no slot" value a shader can still index (exhaustion, quarantine, a dropped binding), so every
+// binding's slot 0 must hold a dummy of its descriptor type, not an unwritten PARTIALLY_BOUND descriptor.
+// Bindings 0 and 1 are pre-filled at creation; 2-4 get theirs here, skipping a binding the fallback dropped or
+// a dummy that could not be made (a storage texel dummy needs a storage-capable format).
+static void nvmtl_heap_init_dummies(void)
+{
+    if (g_heap_binding_count[2] && g_dummyStex.view) nvmtl_heap_write_kind_locked(0, NVMTL_BL_STORAGE_IMAGE, g_dummyStex.view);
+    if (g_heap_binding_count[3] && g_dummyTexView) nvmtl_heap_write_kind_locked(0, NVMTL_BL_UNIFORM_TEXEL, g_dummyTexView);
+    if (g_heap_binding_count[4] && g_dummyTexView && g_dummyTexStorage) nvmtl_heap_write_kind_locked(0, NVMTL_BL_STORAGE_TEXEL, g_dummyTexView);
 }
 // A heap slot for a sampler an argument buffer carries (Metal argument buffers hold samplers by gpuResourceID). Samplers
 // come from nvmtl_sampler_acquire's cache, so one VkSampler per distinct state: slots are kept for the process and shared
@@ -2591,51 +2687,96 @@ uint32_t nvmtl_vk_bindless_put(void *view)
 }
 void nvmtl_vk_bindless_drop(uint32_t slot);
 #define NVMTL_BL_CAP (1u << 18)
-static void **g_bl_key; static uint32_t *g_bl_val; static uint32_t g_bl_n; static pthread_mutex_t g_bl_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t nvmtl_bl_hash(const void *p) { uint64_t x = (uint64_t)(uintptr_t)p; x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; return (uint32_t)x & (NVMTL_BL_CAP - 1); }
-static int nvmtl_bl_find_locked(const void *v) { uint32_t h = nvmtl_bl_hash(v); while (g_bl_key[h]) { if (g_bl_key[h] == v) return (int)h; h = (h + 1) & (NVMTL_BL_CAP - 1); } return -1; }
-uint32_t nvmtl_bl_slot(void *view)
+static struct nvmtl_slot_key *g_bl_key; static uint32_t *g_bl_val; static uint32_t g_bl_n; static pthread_mutex_t g_bl_lock = PTHREAD_MUTEX_INITIALIZER;
+static int nvmtl_bl_same(struct nvmtl_slot_key a, struct nvmtl_slot_key b) { return a.kind == b.kind && a.handle == b.handle; }
+static uint32_t nvmtl_bl_hash(struct nvmtl_slot_key k)
+{
+    uint64_t x = (uint64_t)(uintptr_t)k.handle ^ ((uint64_t)k.kind * 0x9e3779b97f4a7c15ull);
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33;
+    return (uint32_t)x & (NVMTL_BL_CAP - 1);
+}
+// A key with a NULL handle marks an empty bucket, so an empty table needs no other marker.
+static int nvmtl_bl_find_locked(struct nvmtl_slot_key k) { uint32_t h = nvmtl_bl_hash(k); while (g_bl_key[h].handle) { if (nvmtl_bl_same(g_bl_key[h], k)) return (int)h; h = (h + 1) & (NVMTL_BL_CAP - 1); } return -1; }
+// A heap slot for a non-sampled kind. Each heap binding is its own descriptor array with its own count, so this
+// slot comes from that binding's space, never from the sampled g_heap_next (which can be far past binding 2's
+// count). The FIFO/quarantine is per binding too, so a storage slot is never recycled as a sampled one.
+static uint32_t nvmtl_heap_put_kind_locked(uint8_t kind)
+{
+    const uint32_t b = nvmtl_bl_binding(kind);
+    nvmtl_heap_space *sp = &g_heap_space[b];
+    const uint32_t cap = g_heap_binding_count[b];
+    if (!g_heapSet || !cap) return 0;
+    if (!sp->fifo) { sp->fifo = (uint32_t *)calloc(cap, sizeof *sp->fifo); if (!sp->fifo) return 0; sp->cap = cap; }
+    if (!sp->next) sp->next = 1;
+    uint32_t slot = 0;
+    if (sp->next < cap) slot = sp->next++;
+    else if (sp->n > NVMTL_BINDLESS_QUARANTINE) { slot = sp->fifo[sp->head]; sp->head = (sp->head + 1) % sp->cap; sp->n--; }
+    if (slot) sp->live++;
+    return slot;
+}
+static void nvmtl_heap_drop_kind(uint8_t kind, uint32_t slot);
+static uint32_t nvmtl_bl_slot_common(void *view, uint8_t kind)
 {
     if (!view || !g_heapSet) return 0;
+    const struct nvmtl_slot_key key = { kind, view };
     pthread_mutex_lock(&g_bl_lock);
-    if (!g_bl_key) { g_bl_key = (void **)calloc(NVMTL_BL_CAP, sizeof *g_bl_key); g_bl_val = (uint32_t *)calloc(NVMTL_BL_CAP, sizeof *g_bl_val);
+    if (!g_bl_key) { g_bl_key = (struct nvmtl_slot_key *)calloc(NVMTL_BL_CAP, sizeof *g_bl_key); g_bl_val = (uint32_t *)calloc(NVMTL_BL_CAP, sizeof *g_bl_val);
         if (!g_bl_key || !g_bl_val) { free(g_bl_key); free(g_bl_val); g_bl_key = NULL; g_bl_val = NULL; pthread_mutex_unlock(&g_bl_lock); return 0; } }
-    int at = nvmtl_bl_find_locked(view);
+    int at = nvmtl_bl_find_locked(key);
     if (at >= 0) { uint32_t s = g_bl_val[at]; pthread_mutex_unlock(&g_bl_lock); return s; }
     const int full = g_bl_n >= NVMTL_BL_CAP / 2;
     pthread_mutex_unlock(&g_bl_lock);
     if (full) { static int said; if (!said++) nvlog("vk: bindless-all map FULL - this texture reads the dummy"); return 0; }
-    uint32_t s = nvmtl_vk_bindless_put(view);
+    uint32_t s = 0;
+    if (kind == NVMTL_BL_SAMPLED_IMAGE) s = nvmtl_vk_bindless_put(view);
+    else {
+        pthread_mutex_lock(&g_heap_lock);
+        s = nvmtl_heap_put_kind_locked(kind);
+        if (s) nvmtl_heap_write_kind_locked(s, kind, view);
+        pthread_mutex_unlock(&g_heap_lock);
+    }
     if (!s) return 0;
     pthread_mutex_lock(&g_bl_lock);
-    at = nvmtl_bl_find_locked(view);
-    if (at >= 0) { uint32_t won = g_bl_val[at]; pthread_mutex_unlock(&g_bl_lock); nvmtl_vk_bindless_drop(s); return won; }
-    uint32_t h = nvmtl_bl_hash(view); while (g_bl_key[h]) h = (h + 1) & (NVMTL_BL_CAP - 1);
-    g_bl_key[h] = view; g_bl_val[h] = s; g_bl_n++;
+    at = nvmtl_bl_find_locked(key);
+    if (at >= 0) { uint32_t won = g_bl_val[at]; pthread_mutex_unlock(&g_bl_lock); nvmtl_heap_drop_kind(kind, s); return won; }
+    uint32_t h = nvmtl_bl_hash(key); while (g_bl_key[h].handle) h = (h + 1) & (NVMTL_BL_CAP - 1);
+    g_bl_key[h] = key; g_bl_val[h] = s; g_bl_n++;
     pthread_mutex_unlock(&g_bl_lock);
-    { static unsigned said; if (said++ < 2) nvlog("vk: bindless-all - textures reach shaders as heap slots in the per-draw table (first slot %u)", s); }
+    if (kind == NVMTL_BL_SAMPLED_IMAGE) { static unsigned said; if (said++ < 2) nvlog("vk: bindless-all - textures reach shaders as heap slots in the per-draw table (first slot %u)", s); }
     return s;
 }
-static void nvmtl_bl_forget(const void *view)
+uint32_t nvmtl_bl_slot(void *view) { return nvmtl_bl_slot_common(view, NVMTL_BL_SAMPLED_IMAGE); }
+uint32_t nvmtl_bl_slot_kind(void *view, uint8_t kind) { return nvmtl_bl_slot_common(view, kind); }
+static void nvmtl_bl_forget(struct nvmtl_slot_key k)
 {
-    if (!view) return;
+    if (!k.handle) return;
     pthread_mutex_lock(&g_bl_lock);
-    int at = g_bl_key ? nvmtl_bl_find_locked(view) : -1;
+    int at = g_bl_key ? nvmtl_bl_find_locked(k) : -1;
     if (at < 0) { pthread_mutex_unlock(&g_bl_lock); return; }
+    const struct nvmtl_slot_key empty = { 0, NULL };
     uint32_t slot = g_bl_val[at], i = (uint32_t)at, j = i;
-    g_bl_key[i] = NULL; g_bl_n--;
+    g_bl_key[i] = empty; g_bl_n--;
     for (;;) {
         j = (j + 1) & (NVMTL_BL_CAP - 1);
-        if (!g_bl_key[j]) break;
-        uint32_t k = nvmtl_bl_hash(g_bl_key[j]);
-        if ((j > i && (k <= i || k > j)) || (j < i && (k <= i && k > j))) { g_bl_key[i] = g_bl_key[j]; g_bl_val[i] = g_bl_val[j]; g_bl_key[j] = NULL; i = j; }
+        if (!g_bl_key[j].handle) break;
+        uint32_t h = nvmtl_bl_hash(g_bl_key[j]);
+        if ((j > i && (h <= i || h > j)) || (j < i && (h <= i && h > j))) { g_bl_key[i] = g_bl_key[j]; g_bl_val[i] = g_bl_val[j]; g_bl_key[j] = empty; i = j; }
     }
     pthread_mutex_unlock(&g_bl_lock);
-    nvmtl_vk_bindless_drop(slot);
+    nvmtl_heap_drop_kind(k.kind, slot);
 }
 static PFN_vkDestroyImageView g_bl_real_destroy_view;
 static VKAPI_ATTR void VKAPI_CALL nvmtl_bl_destroy_view(VkDevice d, VkImageView v, const VkAllocationCallbacks *a)
-{ nvmtl_bl_forget((const void *)v); g_bl_real_destroy_view(d, v, a); }
+{
+    // only the handle is known here: forget every kind that can be keyed by it
+    for (uint8_t kind = NVMTL_BL_SAMPLED_IMAGE; kind <= NVMTL_BL_STORAGE_TEXEL; kind++)
+        nvmtl_bl_forget((struct nvmtl_slot_key){ kind, (const void *)v });
+    // every image view destroy passes through this hook: drop the registry entry so no snapshot can read the image
+    // after this. Idempotent, so nvmtl_vk_image_view_destroy's own removal stays as a fast path that also works if
+    // the hook was never installed.
+    nvmtl_view_image_remove(v);
+    g_bl_real_destroy_view(d, v, a);
+}
 void nvmtl_bl_hook_destroy(void) { if (!g_bl_real_destroy_view && pvkDestroyImageView) { g_bl_real_destroy_view = pvkDestroyImageView; pvkDestroyImageView = nvmtl_bl_destroy_view; } }
 void nvmtl_vk_bindless_drop(uint32_t slot)
 {
@@ -2644,6 +2785,25 @@ void nvmtl_vk_bindless_drop(uint32_t slot)
     nvmtl_heap_write_locked(slot, g_dummyImg.view);
     g_heap_fifo[(g_heap_fifo_head + g_heap_fifo_n) % NVMTL_BINDLESS_SLOTS] = slot; g_heap_fifo_n++;
     if (g_heap_live) g_heap_live--;
+    pthread_mutex_unlock(&g_heap_lock);
+}
+// Drop a slot of any kind. The sampled kind keeps exactly the FIFO and quarantine of nvmtl_vk_bindless_drop; the
+// others write their own binding's dummy and recycle in their own space, so a storage slot is never handed out
+// as a sampled one (which would overwrite its descriptor with the sampled dummy).
+static void nvmtl_heap_drop_kind(uint8_t kind, uint32_t slot)
+{
+    if (kind == NVMTL_BL_SAMPLED_IMAGE) { nvmtl_vk_bindless_drop(slot); return; }
+    nvmtl_heap_space *sp = &g_heap_space[nvmtl_bl_binding(kind)];
+    if (!slot || !sp->cap || slot >= sp->cap) return;
+    // the dummy must be valid for the binding's descriptor type, or the recycled slot keeps naming the old object:
+    // g_dummyTexView is created for storage only when its format supports storage texel buffers
+    void *dummy = kind == NVMTL_BL_STORAGE_IMAGE ? g_dummyStex.view
+                : kind == NVMTL_BL_UNIFORM_TEXEL ? g_dummyTexView
+                : kind == NVMTL_BL_STORAGE_TEXEL && g_dummyTexStorage ? g_dummyTexView : NULL;
+    pthread_mutex_lock(&g_heap_lock);
+    nvmtl_heap_write_kind_locked(slot, kind, dummy);
+    sp->fifo[(sp->head + sp->n) % sp->cap] = slot; sp->n++;
+    if (sp->live) sp->live--;
     pthread_mutex_unlock(&g_heap_lock);
 }
 
@@ -7183,12 +7343,17 @@ static nvk_image *nvmtl_view_image(const void *view)
     pthread_mutex_unlock(&g_view_image_lock);
     return img;
 }
-void nvmtl_vk_image_view_destroy(void *view)
+static void nvmtl_view_image_remove(void *view)
 {
     if (!view) return;
     pthread_mutex_lock(&g_view_image_lock);
     for (uint32_t i = 0; i < g_view_image_n; i++) if (g_view_images[i].view == view) { g_view_images[i] = g_view_images[--g_view_image_n]; break; }
     pthread_mutex_unlock(&g_view_image_lock);
+}
+void nvmtl_vk_image_view_destroy(void *view)
+{
+    if (!view) return;
+    nvmtl_view_image_remove(view);
     pvkDestroyImageView(g_dev, (VkImageView)view, NULL);
 }
 int nvmtl_vk_texel_on(void) { return g_mutable && pvkCreateBufferView != NULL; }
@@ -7223,12 +7388,26 @@ int nvmtl_vk_texel_view_create(nvk_buffer *b, size_t offset, size_t range, uint3
 }
 void nvmtl_vk_texel_view_destroy(void *alias, void *view)
 {
+    // the heap map holds this handle for both texel kinds: forget them while the view is still alive, so the
+    // recycled slots are rewritten with the dummy instead of keeping a destroyed VkBufferView
+    if (view) {
+        nvmtl_bl_forget((struct nvmtl_slot_key){ NVMTL_BL_UNIFORM_TEXEL, view });
+        nvmtl_bl_forget((struct nvmtl_slot_key){ NVMTL_BL_STORAGE_TEXEL, view });
+    }
     if (view && pvkDestroyBufferView) pvkDestroyBufferView(g_dev, (VkBufferView)view, NULL);
     if (alias) pvkDestroyBuffer(g_dev, (VkBuffer)alias, NULL);
 }
 int nvmtl_vk_bind_texel_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view, int storage)
 {
     if (index >= NVMTL_NTEX) { nvlog("bind texel view: index %u is outside [0,%d)", index, NVMTL_NTEX); return -1; }
+    if (view && g_heapSet) {
+        // register the view in heap binding 3 (and 4 when the same view is also bound as a storage texel buffer);
+        // a per-kind space keeps the slot inside that binding's real count, and the direct bind below stays
+        if (!nvmtl_bl_slot_kind(view, NVMTL_BL_UNIFORM_TEXEL)) { static int said; if (!said++) nvlog("vk: no uniform-texel heap slot left - a bindless texel read of this view reads the heap's dummy"); }
+        // a storage texel key is only registered when its drop can be reset to a storage-capable dummy; otherwise a
+        // recycled slot would keep the destroyed VkBufferView, so the direct set-0 bind is the only carrier
+        if (storage && index < NVMTL_NSTEX && g_dummyTexStorage && !nvmtl_bl_slot_kind(view, NVMTL_BL_STORAGE_TEXEL)) { static int said; if (!said++) nvlog("vk: no storage-texel heap slot left - a bindless texel write to this view reads the heap's dummy"); }
+    }
     int rc = nvmtl_bind_slot(c, set, NVMTL_NBUF + index, NVMTL_SLOT_TEXBUF, view, 0);
     if (index < NVMTL_NSTEX) nvmtl_bind_slot(c, set, NVMTL_STEX_BASE + index, storage && view ? NVMTL_SLOT_TEXBUF : NVMTL_SLOT_NONE, storage ? view : NULL, 0);
     return rc;
@@ -7289,6 +7468,11 @@ int nvmtl_vk_bind_texture_view_general(nvk_cmdbuf *c, uint32_t set, uint32_t ind
 int nvmtl_vk_bind_storage_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view)
 {
     if (index >= NVMTL_NSTEX) return -1;
+    if (view && g_heapSet) {
+        // also give the view a slot in heap binding 2, so a bindless storage write can reach it; when the space is
+        // exhausted (or binding 2 was dropped) the direct set-0 binding below still carries the write
+        if (!nvmtl_bl_slot_kind(view, NVMTL_BL_STORAGE_IMAGE)) { static int said; if (!said++) nvlog("vk: no storage-image heap slot left - a bindless storage write to this view reads the heap's dummy"); }
+    }
     return nvmtl_bind_slot(c, set, NVMTL_STEX_BASE + index, view ? NVMTL_SLOT_TEX : NVMTL_SLOT_NONE, view, 0);
 }
 

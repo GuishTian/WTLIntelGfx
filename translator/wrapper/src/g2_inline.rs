@@ -157,7 +157,7 @@ pub fn apply(bytes: &[u8], mask: u32) -> Result<(Vec<u8>, u32), String> {
         Instruction::new(Op::Decorate, None, None, vec![Operand::IdRef(arr), Operand::Decoration(Decoration::ArrayStride), Operand::LiteralBit32(4)]),
         Instruction::new(Op::MemberDecorate, None, None, vec![Operand::IdRef(block), Operand::LiteralBit32(1), Operand::Decoration(Decoration::Offset), Operand::LiteralBit32(INLINE_OFFSET)]),
     ]);
-    plan.sort_by(|a, b| (b.0.f, b.0.b, b.0.i).cmp(&(a.0.f, a.0.b, a.0.i)));
+    plan.sort_by_key(|entry| std::cmp::Reverse((entry.0.f, entry.0.b, entry.0.i)));
     for (s, ks) in plan {
         let result = m.functions[s.f].blocks[s.b].instructions[s.i].result_id.ok_or("load without a result")?;
         let mut seq = Vec::new();

@@ -44,24 +44,41 @@ def name(off):
 
 def bar0_of(header_line):
     # PCIDEV <bus-devfn> <vendor-device> <irq> <bar0> ...: bit 0..3 are flags, the base is the rest
-    return int(header_line.split()[4], 16) & ~0xF
+    try:
+        return int(header_line.split()[4], 16) & ~0xF
+    except (IndexError, ValueError):
+        return None
 
 
 def decode(path):
     bar0 = None
     last = {}
     seq = []
+    # Malformed trace lines are skipped, never fatal; a file that is not xz still raises lzma.LZMAError.
     with lzma.open(path, "rt", errors="replace") as f:
         for line in f:
-            if bar0 is None and line.startswith("PCIDEV ") and line.split()[2].startswith("8086") and line.rstrip().endswith(("i915", "xe")):
+            if bar0 is None and line.startswith("PCIDEV "):
+                p = line.split()
+                if len(p) < 5 or not p[2].startswith("8086") or not line.rstrip().endswith(("i915", "xe")):
+                    continue
+                try:
+                    device = int(p[2][4:8], 16)
+                except ValueError:
+                    continue
                 bar0 = bar0_of(line)
-                last["_DEVICE"] = int(line.split()[2][4:8], 16)
+                if bar0 is not None:
+                    last["_DEVICE"] = device
                 continue
             if bar0 is None or not line.startswith("W "):
                 continue
             p = line.split()
             # W <width> <timestamp> <map-id> <phys-addr> <value> <pc> <pid>
-            addr, val = int(p[4], 16), int(p[5], 16)
+            if len(p) < 6:
+                continue
+            try:
+                addr, val = int(p[4], 16), int(p[5], 16)
+            except ValueError:
+                continue
             off = addr - bar0
             if not (0 <= off < 0x200000):
                 continue
