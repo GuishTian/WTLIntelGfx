@@ -2486,29 +2486,67 @@ static int ensure_descriptors_locked(void)
         // buffer holds is read as the slot in the low word of its gpuResourceID, nvmtl_vk_bindless_sampler_slot)
         // NVMTL_NO_ARGBUF_SAMPLERS=1 leaves the sampler binding out. A device that refuses the two-binding heap gets the
         // one-binding heap (below), never none: a heap that fails to create turns every bindless texture off.
-        const char *nas = getenv("NVMTL_NO_ARGBUF_SAMPLERS"); uint32_t hnb = (nas && nas[0] == '1') ? 1u : 2u;
-        const VkDescriptorBindingFlags hfs[2] = { hf, hf };
+        const char *nas = getenv("NVMTL_NO_ARGBUF_SAMPLERS"); uint32_t hnb = 0;
+#define NVMTL_HEAP_ENTRIES 5
+        VkDescriptorBindingFlags hfs[NVMTL_HEAP_ENTRIES];
         VkDescriptorSetLayoutBindingFlagsCreateInfo hfi = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, NULL, hnb, hfs };
-        VkDescriptorSetLayoutBinding hb[2] = { { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, NVMTL_BINDLESS_SLOTS, VK_SHADER_STAGE_ALL, NULL },
-                                               { 1, VK_DESCRIPTOR_TYPE_SAMPLER, NVMTL_BINDLESS_SAMPLER_SLOTS, VK_SHADER_STAGE_ALL, NULL } };
+        VkDescriptorSetLayoutBinding hb[NVMTL_HEAP_ENTRIES];
         VkDescriptorSetLayoutCreateInfo hli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &hfi,
                                                 VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, hnb, hb };
-        VkDescriptorPoolSize hs[2] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, NVMTL_BINDLESS_SLOTS }, { VK_DESCRIPTOR_TYPE_SAMPLER, NVMTL_BINDLESS_SAMPLER_SLOTS } };
+        VkDescriptorPoolSize hs[NVMTL_HEAP_ENTRIES];
+        /* The heap's bindings in the translator's order (reflect.rs BINDLESS_*_BINDING); the fallback loop drops them
+         * from the tail, so the least essential entry is last. The storage-image and texel counts are the Vulkan guaranteed set minima, since this
+         * header has no update-after-bind limit fields for them; the translator asks for
+         * NVMTL_BINDLESS_SLOTS (131072) each. */
+        uint32_t heap_slots[3] = {
+            /* this header has no update-after-bind storage-image or texel-buffer limit fields in
+             * VkPhysicalDeviceLimits: use the Vulkan guaranteed set minima (storage images >= 4,
+             * uniform texel buffers >= 64, storage texel buffers >= 4) */
+            4u,
+            64u,
+            4u,
+        };
+        const struct { uint32_t binding; VkDescriptorType type; uint32_t count; } heap_entries[NVMTL_HEAP_ENTRIES] = {
+            { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, NVMTL_BINDLESS_SLOTS },
+            { 1, VK_DESCRIPTOR_TYPE_SAMPLER, NVMTL_BINDLESS_SAMPLER_SLOTS },
+            { 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, heap_slots[0] },
+            { 3, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, heap_slots[1] },
+            { 4, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, heap_slots[2] },
+        };
+        /* Retry with fewer heap bindings when the device refuses the full heap: drop 4, 3, 2, then the sampler.
+         * Binding 0 (sampled images) is the heap itself and is never dropped; if the device refuses even that,
+         * hnb ends 0 and the no-heap path below turns bindless off explicitly. */
+        static const uint32_t heap_drop_order[] = { 4, 3, 2, 1 };
+        uint32_t hdropped = 0;
+        int hsampler = 0;
         VkDescriptorPoolCreateInfo hpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL,
-                                           VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, 1, hnb, hs };
+                                           VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, 1, 0, hs };
         VkDescriptorSetLayout hl = VK_NULL_HANDLE; VkDescriptorPool hp = VK_NULL_HANDLE; VkDescriptorSet hset = VK_NULL_HANDLE;
         VkResult hr = VK_ERROR_UNKNOWN;
         for (;;) {
+            hnb = 0; hsampler = 0;
+            for (uint32_t i = 0; i < NVMTL_HEAP_ENTRIES; i++) {
+                int dropped = i == 1 && nas && nas[0] == '1';   /* NVMTL_NO_ARGBUF_SAMPLERS leaves the sampler binding out */
+                for (uint32_t d = 0; d < hdropped; d++) if (heap_drop_order[d] == i) dropped = 1;
+                if (dropped) continue;
+                hfs[hnb] = hf;
+                hb[hnb] = (VkDescriptorSetLayoutBinding){ heap_entries[i].binding, heap_entries[i].type, heap_entries[i].count, VK_SHADER_STAGE_ALL, NULL };
+                hs[hnb] = (VkDescriptorPoolSize){ heap_entries[i].type, heap_entries[i].count };
+                if (i == 1) hsampler = 1;
+                hnb++;
+            }
             hfi.bindingCount = hli.bindingCount = hpi.poolSizeCount = hnb;
             hr = pvkCreateDescriptorSetLayout(g_dev, &hli, NULL, &hl);
             if (hr == VK_SUCCESS) hr = pvkCreateDescriptorPool(g_dev, &hpi, NULL, &hp);
             if (hr == VK_SUCCESS) { VkDescriptorSetAllocateInfo hai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, hp, 1, &hl };
                                     hr = pvkAllocateDescriptorSets(g_dev, &hai, &hset); }
-            if (hr == VK_SUCCESS || hnb == 1) break;
-            nvlog("vk: BINDLESS heap with the sampler binding refused (vk result %d) - the texture-only heap instead; argument-buffer samplers read the default", (int)hr);
+            if (hr == VK_SUCCESS) break;
+            if (hdropped >= sizeof heap_drop_order / sizeof *heap_drop_order) { hnb = 0; break; }
+            nvlog("vk: BINDLESS heap refused (vk result %d) - dropping binding %u and retrying", (int)hr, heap_drop_order[hdropped]);
             if (hp) { pvkDestroyDescriptorPool(g_dev, hp, NULL); hp = VK_NULL_HANDLE; }
             if (hl) { pvkDestroyDescriptorSetLayout(g_dev, hl, NULL); hl = VK_NULL_HANDLE; }
-            hset = VK_NULL_HANDLE; hnb = 1;
+            hset = VK_NULL_HANDLE;
+            hdropped++;
         }
         VkDescriptorImageInfo *fill = hr == VK_SUCCESS ? (VkDescriptorImageInfo *)malloc(sizeof *fill * NVMTL_BINDLESS_SLOTS) : NULL;
         if (fill && g_dummyImg.view) {
@@ -2522,7 +2560,7 @@ static int ensure_descriptors_locked(void)
                 sfill[k] = (VkDescriptorImageInfo){ (VkSampler)g_dummySampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
             VkWriteDescriptorSet sw = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, hset, 1, 0, NVMTL_BINDLESS_SAMPLER_SLOTS,
                                         VK_DESCRIPTOR_TYPE_SAMPLER, sfill, NULL, NULL };
-            if (hnb == 2) { pvkUpdateDescriptorSets(g_dev, 1, &sw, 0, NULL); g_heap_sampler_binding = 1; }
+            if (hsampler) { pvkUpdateDescriptorSets(g_dev, 1, &sw, 0, NULL); g_heap_sampler_binding = 1; }
             g_heapLayout = hl; g_heapPool = hp; g_heapSet = hset;
             nvlog("vk: BINDLESS heap ready - set 2, %d sampled images, every slot the dummy until a texture asks for its gpuResourceID", NVMTL_BINDLESS_SLOTS);
         } else {
