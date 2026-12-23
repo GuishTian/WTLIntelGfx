@@ -2241,7 +2241,11 @@ static VkDescriptorSetLayout g_heapLayout; static VkDescriptorPool g_heapPool; s
 static int g_heap_sampler_binding;   /* 1 = binding 1 holds samplers (NVMTL_ARGBUF_SAMPLERS=1) */
 static pthread_mutex_t g_heap_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_heap_next = 1;
-static uint32_t g_heap_fifo[NVMTL_BINDLESS_SLOTS]; static uint32_t g_heap_fifo_head, g_heap_fifo_n, g_heap_live;
+// One quarantine FIFO per heap kind (row 0 unused): a slot dropped from binding 2 must not be handed to the sampled
+// put, which rewrites binding 0 only and would leave binding 2 naming the dropped view.
+#define NVMTL_BL_KINDS 5
+static uint32_t g_heap_fifo[NVMTL_BL_KINDS][NVMTL_BINDLESS_SLOTS];
+static uint32_t g_heap_fifo_head[NVMTL_BL_KINDS], g_heap_fifo_n[NVMTL_BL_KINDS], g_heap_live;
 
 static nvk_image             g_dummyStex;
 static VkSampler             g_dummySampler;
@@ -2645,8 +2649,10 @@ uint32_t nvmtl_vk_bindless_put(void *view)
     uint32_t slot = 0, live = 0;
     pthread_mutex_lock(&g_heap_lock);
     if (g_heap_next < NVMTL_BINDLESS_SLOTS) slot = g_heap_next++;
-    else if (g_heap_fifo_n > NVMTL_BINDLESS_QUARANTINE) {
-        slot = g_heap_fifo[g_heap_fifo_head]; g_heap_fifo_head = (g_heap_fifo_head + 1) % NVMTL_BINDLESS_SLOTS; g_heap_fifo_n--;
+    else if (g_heap_fifo_n[NVMTL_BL_SAMPLED_IMAGE] > NVMTL_BINDLESS_QUARANTINE) {
+        slot = g_heap_fifo[NVMTL_BL_SAMPLED_IMAGE][g_heap_fifo_head[NVMTL_BL_SAMPLED_IMAGE]];
+        g_heap_fifo_head[NVMTL_BL_SAMPLED_IMAGE] = (g_heap_fifo_head[NVMTL_BL_SAMPLED_IMAGE] + 1) % NVMTL_BINDLESS_SLOTS;
+        g_heap_fifo_n[NVMTL_BL_SAMPLED_IMAGE]--;
     }
     if (slot) { nvmtl_heap_write_locked(slot, view); live = ++g_heap_live; }
     pthread_mutex_unlock(&g_heap_lock);
@@ -2658,6 +2664,7 @@ void nvmtl_vk_bindless_drop(uint32_t slot);
 #define NVMTL_BL_CAP (1u << 18)
 static struct nvmtl_slot_key *g_bl_key; static uint32_t *g_bl_val; static uint32_t g_bl_n; static pthread_mutex_t g_bl_lock = PTHREAD_MUTEX_INITIALIZER;
 static int nvmtl_bl_same(struct nvmtl_slot_key a, struct nvmtl_slot_key b) { return a.kind == b.kind && a.handle == b.handle; }
+static void nvmtl_heap_drop_kind(uint8_t kind, uint32_t slot);
 static uint32_t nvmtl_bl_hash(struct nvmtl_slot_key k)
 {
     uint64_t x = (uint64_t)(uintptr_t)k.handle ^ ((uint64_t)k.kind * 0x9e3779b97f4a7c15ull);
@@ -2705,7 +2712,7 @@ static void nvmtl_bl_forget(struct nvmtl_slot_key k)
         if ((j > i && (h <= i || h > j)) || (j < i && (h <= i && h > j))) { g_bl_key[i] = g_bl_key[j]; g_bl_val[i] = g_bl_val[j]; g_bl_key[j] = empty; i = j; }
     }
     pthread_mutex_unlock(&g_bl_lock);
-    nvmtl_vk_bindless_drop(slot);
+    nvmtl_heap_drop_kind(k.kind, slot);
 }
 static PFN_vkDestroyImageView g_bl_real_destroy_view;
 static VKAPI_ATTR void VKAPI_CALL nvmtl_bl_destroy_view(VkDevice d, VkImageView v, const VkAllocationCallbacks *a)
@@ -2716,15 +2723,23 @@ static VKAPI_ATTR void VKAPI_CALL nvmtl_bl_destroy_view(VkDevice d, VkImageView 
     g_bl_real_destroy_view(d, v, a);
 }
 void nvmtl_bl_hook_destroy(void) { if (!g_bl_real_destroy_view && pvkDestroyImageView) { g_bl_real_destroy_view = pvkDestroyImageView; pvkDestroyImageView = nvmtl_bl_destroy_view; } }
-void nvmtl_vk_bindless_drop(uint32_t slot)
+// Drop a slot of any kind: write that kind's dummy into its own binding and recycle it only in that kind's FIFO.
+// A slot whose dummy is missing is retired instead of recycled - the stale descriptor then stays unreachable.
+static void nvmtl_heap_drop_kind(uint8_t kind, uint32_t slot)
 {
-    if (!g_heapSet || !slot || slot >= NVMTL_BINDLESS_SLOTS) return;
+    if (!g_heapSet || !slot || slot >= NVMTL_BINDLESS_SLOTS || kind == 0 || kind >= NVMTL_BL_KINDS) return;
+    void *dummy = kind == NVMTL_BL_SAMPLED_IMAGE ? g_dummyImg.view
+                : kind == NVMTL_BL_STORAGE_IMAGE ? g_dummyStex.view : g_dummyTexView;
     pthread_mutex_lock(&g_heap_lock);
-    nvmtl_heap_write_locked(slot, g_dummyImg.view);
-    g_heap_fifo[(g_heap_fifo_head + g_heap_fifo_n) % NVMTL_BINDLESS_SLOTS] = slot; g_heap_fifo_n++;
+    nvmtl_heap_write_kind_locked(slot, kind, dummy);
+    if (dummy) {
+        g_heap_fifo[kind][(g_heap_fifo_head[kind] + g_heap_fifo_n[kind]) % NVMTL_BINDLESS_SLOTS] = slot;
+        g_heap_fifo_n[kind]++;
+    }
     if (g_heap_live) g_heap_live--;
     pthread_mutex_unlock(&g_heap_lock);
 }
+void nvmtl_vk_bindless_drop(uint32_t slot) { nvmtl_heap_drop_kind(NVMTL_BL_SAMPLED_IMAGE, slot); }
 
 int nvmtl_vk_bind_buffer_offset(nvk_cmdbuf *c, uint32_t set, uint32_t index, size_t offset);
 
