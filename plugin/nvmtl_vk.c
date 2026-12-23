@@ -2784,7 +2784,9 @@ static void nvmtl_heap_drop_kind(uint8_t kind, uint32_t slot)
                 : kind == NVMTL_BL_STORAGE_TEXEL && g_dummyTexStorage ? g_dummyTexView : NULL;
     pthread_mutex_lock(&g_heap_lock);
     nvmtl_heap_write_kind_locked(slot, kind, dummy);
-    sp->fifo[(sp->head + sp->n) % sp->cap] = slot; sp->n++;
+    // without a valid dummy the write above did nothing, so recycling would hand out a slot that still names the
+    // destroyed object: retire it instead
+    if (dummy) { sp->fifo[(sp->head + sp->n) % sp->cap] = slot; sp->n++; }
     if (sp->live) sp->live--;
     pthread_mutex_unlock(&g_heap_lock);
 }
