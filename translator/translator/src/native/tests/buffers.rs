@@ -12338,8 +12338,8 @@ rhs:
     assert!(
         !asm.contains("OpTypePointer Private")
             && asm.contains("OpConstantNull")
-            && asm.contains("OpCopyObject"),
-        "expected typed zero values without private pointer backing:\n{asm}"
+            && !asm.contains("OpUndef"),
+        "expected typed zero values without private pointer backing or an opaque address:\n{asm}"
     );
     if std::process::Command::new("spirv-val")
         .arg("--version")
