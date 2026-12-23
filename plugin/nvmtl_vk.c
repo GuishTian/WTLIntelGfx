@@ -2775,10 +2775,14 @@ static void nvmtl_heap_drop_kind(uint8_t kind, uint32_t slot)
     if (kind == NVMTL_BL_SAMPLED_IMAGE) { nvmtl_vk_bindless_drop(slot); return; }
     nvmtl_heap_space *sp = &g_heap_space[nvmtl_bl_binding(kind)];
     if (!slot || !sp->cap || slot >= sp->cap) return;
-    void *dummy = kind == NVMTL_BL_STORAGE_IMAGE ? g_dummyStex.view : NULL;
+    // The dummy must be valid for the binding's descriptor type, or the recycled slot keeps naming the old object.
+    // g_dummyTexView is a uniform texel view; whether it also carries STORAGE_TEXEL_BUFFER is only recorded on the
+    // later texel-writes branch, so a storage texel slot is retired here instead of recycled.
+    void *dummy = kind == NVMTL_BL_STORAGE_IMAGE ? g_dummyStex.view
+                : kind == NVMTL_BL_UNIFORM_TEXEL ? g_dummyTexView : NULL;
     pthread_mutex_lock(&g_heap_lock);
     nvmtl_heap_write_kind_locked(slot, kind, dummy);
-    sp->fifo[(sp->head + sp->n) % sp->cap] = slot; sp->n++;
+    if (dummy) { sp->fifo[(sp->head + sp->n) % sp->cap] = slot; sp->n++; }
     if (sp->live) sp->live--;
     pthread_mutex_unlock(&g_heap_lock);
 }
