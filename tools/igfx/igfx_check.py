@@ -103,19 +103,28 @@ def check(f, trace_name, edid_name, vbt_name=None):
     return None, None, None
 
 
-if __name__ == "__main__":
+def main(argv):
     total = passed = 0
-    for z, f, tr, ed, vb in machines(sys.argv[1]):
+    for z, f, tr, ed, vb in machines(argv[1]):
         t, diff, missing = check(f, tr, ed, vb)
+        if t in ("bad-link", "bad-vbt"):
+            total += 1
+            name = tr.split("/")[0][:60]
+            print("FAIL %-60s %s" % (name, t))
+            continue
         if t not in ("A", "B", "C", "D"):
             print("SKIP %-60s %s" % (tr.split("/")[0][:60], t or "no-panel"))
-            continue   # not a panel Linux drove from the iGPU (MUX set to the NVIDIA card), or a malformed upload
+            continue   # not a panel Linux drove from the iGPU (MUX set to the NVIDIA card), or an unreadable upload
         total += 1
         ok = not diff
         passed += ok
         name = tr.split("/")[0][:60]
         print("%s %-60s transcoder %s%s%s" % ("PASS" if ok else "FAIL", name, t,
                                                "" if ok else " " + ", ".join("%s want 0x%x got 0x%x" % (k, a, b) for k, (a, b) in diff.items()),
-                                               (" (not written: %s)" % ",".join(missing)) if missing and "--verbose" in sys.argv else ""))
+                                               (" (not written: %s)" % ",".join(missing)) if missing and "--verbose" in argv else ""))
     print("%d/%d recorded panels match the plan" % (passed, total))
-    sys.exit(0 if total and passed == total else 1)
+    return 0 if total and passed == total else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

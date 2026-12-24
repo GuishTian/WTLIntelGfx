@@ -174,6 +174,63 @@ def test_check_reports_a_short_edid_as_no_timing():
         assert _check(d) == ("no-timing", None, None)
 
 
+def _run(folder):
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+
+    out = io.StringIO()
+    err = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = C.main(["igfx_check.py", folder])
+    return rc, out.getvalue(), err.getvalue()
+
+
+def test_cli_bad_vbt_counts_as_failure():
+    # plan failure (bad-vbt) is a failure, not a skip: two uploads => 1/2, nonzero exit
+    with tempfile.TemporaryDirectory() as d:
+        _upload(d, "good.zip", {TRACE: _trace(_recorded()), EDID_MEMBER: EDID})
+        _upload(d, "bad.zip", {TRACE: _trace(_recorded()), EDID_MEMBER: EDID, VBT_MEMBER: b"$VBT" + b"\0" * 20})
+        rc, out, _ = _run(d)
+        assert rc == 1
+        assert "FAIL " in out and " bad-vbt" in out
+        assert "1/2 recorded panels match the plan" in out
+
+
+def test_cli_bad_link_counts_as_failure():
+    # plan failure (bad-link) is a failure, not a skip (the reported two-upload case)
+    real = C.X.decode
+    calls = []
+
+    def boom(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            return real(*a, **k)
+        raise ValueError("boom")
+
+    with tempfile.TemporaryDirectory() as d:
+        _upload(d, "a_good.zip", {TRACE: _trace(_recorded()), EDID_MEMBER: EDID})
+        _upload(d, "b_link.zip", {TRACE: _trace(_recorded()), EDID_MEMBER: EDID})
+        C.X.decode = boom
+        try:
+            rc, out, _ = _run(d)
+        finally:
+            C.X.decode = real
+        assert rc == 1
+        assert "FAIL " in out and " bad-link" in out
+        assert "1/2 recorded panels match the plan" in out
+
+
+def test_cli_unreadable_upload_stays_skip():
+    # an upload that cannot be read (bad trace) stays a skip, so a good one still passes as 1/1
+    with tempfile.TemporaryDirectory() as d:
+        _upload(d, "good.zip", {TRACE: _trace(_recorded()), EDID_MEMBER: EDID})
+        _upload(d, "broken.zip", {TRACE: b"garbage", EDID_MEMBER: EDID})
+        rc, out, _ = _run(d)
+        assert rc == 0
+        assert "SKIP " in out and " bad-trace" in out
+        assert "1/1 recorded panels match the plan" in out
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):
