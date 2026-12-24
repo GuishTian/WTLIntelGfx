@@ -25,6 +25,27 @@ EDID = bytes.fromhex(
     "004d4e453030375a41332d320a2001fc"
 )
 
+# 2560x1600@120 Hz eDP panel of the ThinkBook 16 G6+ IMH (8086:7D55, display 14): the machine whose
+# literal register values below were recorded (PR #36).
+THINKBOOK_EDID = bytes.fromhex(
+    "00ffffffffffff0009e5c10a00000000"
+    "271f0104b522157803f2f1a3544d9926"
+    "10515500000001010101010101010101"
+    "0101010101011f6c00a0a04060603020"
+    "360058d710000018000000fd003078cc"
+    "cc37010a202020202020000000fe0042"
+    "4f452043510a202020202020000000fe"
+    "004e4531363051444d2d4e59320a019b"
+    "70137900000301143dd80085ff099f00"
+    "2f001f003f065f000200050000000000"
+    "00000000000000000000000000000000"
+    "00000000000000000000000000000000"
+    "00000000000000000000000000000000"
+    "00000000000000000000000000000000"
+    "00000000000000000000000000000000"
+    "00000000000000000000000000002290"
+)
+
 MTL = 0x7D55                       # display version 14
 ADLP = 0x4626                      # display version 13: also plans the combo-PHY DPLL
 BAR0 = 0xF0000000
@@ -221,6 +242,24 @@ def test_check_returns_nothing_without_the_panel_transcoder():
     with tempfile.TemporaryDirectory() as d:
         _upload(d, {TRACE: _trace(_lines(regs)), EDID_MEMBER: EDID})
         assert _check(d) == (None, None, None)
+
+
+def test_check_matches_measured_register_literals():
+    # Literal values recorded on the ThinkBook 16 G6+ IMH (PR #36), not recomputed by plan/panel_plan/ddi_plan:
+    # a wrong formula in igfx_plan.py now disagrees with the trace instead of planning both sides to match.
+    vbt = _vbt([(27, _edp([(2000, 20, 5, 500, 7000)] * 16, rate=27000)),
+                (40, b"\x02"), (43, _backlight([200] * 16))])
+    # PLANE_STRIDE_1 is the linear 0xA0 plan; the machine's 4-tiled niri fb wrote 0x50, so stride is not pinned.
+    regs = [(0x60000, 0x0A9F09FF), (0x60004, 0x0A9F09FF), (0x60008, 0x0A4F0A2F),
+            (0x6000C, 0x069F063F), (0x60010, 0x069F0000), (0x60014, 0x06480642),
+            (0x6001C, 0x09FF063F), (0x70188, 0xA0), (0x70190, 0x063F09FF),
+            (0x60400, 0x8A100006), (0x64000, 0x80000006),
+            (PP_ON_DELAYS, 0x07D00001), (PP_OFF_DELAYS, 0x01F40001),
+            (BLC_PWM_PCH_CTL2, 0x0002EE00), (PP_CONTROL, 8 << 4)]
+    with tempfile.TemporaryDirectory() as d:
+        _upload(d, {TRACE: _trace(_lines(regs) + _write_msg(0x100, b"\x0a\x04")),
+                    EDID_MEMBER: THINKBOOK_EDID, VBT_MEMBER: vbt})
+        assert _check(d) == ("A", {}, [])
 
 
 if __name__ == "__main__":
