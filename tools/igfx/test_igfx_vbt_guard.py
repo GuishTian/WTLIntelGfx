@@ -67,9 +67,29 @@ def test_a_short_backlight_block_leaves_the_pwm_unset():
 
 
 def test_a_short_link_rate_area_leaves_the_cap_at_zero():
-    # panel type 40: its power sequence fits in 812 bytes, its byte-780 entry does not
-    p = P.vbt_panel(_vbt([(27, bytes(812)), (40, b"\x28")]), EDID)
-    assert p["panel_type"] == 40 and p["max_link_rate"] == 0
+    # panel type 15: its power sequence fits in 811 bytes, its byte-780 entry does not
+    p = P.vbt_panel(_vbt([(27, bytes(811)), (40, b"\x0f")]), EDID)
+    assert p["panel_type"] == 15 and p["max_link_rate"] == 0
+
+
+def test_invalid_panel_type_16_falls_back_to_zero():
+    # Linux vbt_get_panel_type(): > 0xf and != 0xff is invalid -> panel 0
+    p = P.vbt_panel(_vbt([(27, bytes(812)), (40, b"\x10")]), EDID)
+    assert p["panel_type"] == 0
+
+
+def test_invalid_panel_type_254_falls_back_to_zero():
+    # 254 is invalid (not 0-15, not 0xff); block is large enough that only the validity check rejects it
+    p = P.vbt_panel(_vbt([(27, bytes(2550)), (40, b"\xfe")]), EDID)
+    assert p["panel_type"] == 0
+
+
+def test_panel_type_0xff_matches_pnp_id():
+    # 0xff is the PnP-id sentinel, not an invalid panel type: match the EDID's id in block 42
+    lfp = bytearray(256)                       # 16 x 16-byte entries
+    lfp[32:42] = EDID[8:18]                    # match at index 2
+    p = P.vbt_panel(_vbt([(27, bytes(812)), (40, b"\xff"), (42, bytes(lfp))]), EDID)
+    assert p["panel_type"] == 2
 
 
 def test_a_short_lfp_data_does_not_divide_by_zero():

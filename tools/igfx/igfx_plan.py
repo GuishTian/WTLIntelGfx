@@ -100,6 +100,8 @@ def vbt_panel(vbt, edid):
     if 27 not in b:
         raise ValueError("no BDB_EDP block")
     pt = b[40][0] if b.get(40) else 0
+    if pt > 0x0F and pt != 0xFF:	# Linux vbt_get_panel_type(): 0-15 or 0xff only; anything else -> panel 0
+        pt = 0
     if pt == 0xFF:
         lfp = b.get(42, b"")
         i = lfp.find(edid[8:18])
