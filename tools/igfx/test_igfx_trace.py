@@ -32,15 +32,15 @@ def _r(off, val):
 
 
 def test_decode_collects_the_last_value_of_each_named_register():
-    path = _trace([_w(0x60000, 0x0A9F09FF), _w(0x6000C, 0x069F063F), _w(0x6001C, 0x063F09FF),
+    path = _trace([_w(0x60000, 0x0A9F09FF), _w(0x6000C, 0x069F063F), _w(0x6001C, 0x09FF063F),
                    _w(0x60000, 0x0A9F09FF)])          # the later write wins
     bar0, last, seq = T.decode(path)
     assert bar0 == BAR0
     assert last["_DEVICE"] == 0x7D55
     assert last["HTOTAL_A"] == 0x0A9F09FF
     assert last["VTOTAL_A"] == 0x069F063F
-    assert last["PIPESRC_A"] == 0x063F09FF
-    assert seq == [("HTOTAL_A", 0x0A9F09FF), ("VTOTAL_A", 0x069F063F), ("PIPESRC_A", 0x063F09FF),
+    assert last["PIPESRC_A"] == 0x09FF063F
+    assert seq == [("HTOTAL_A", 0x0A9F09FF), ("VTOTAL_A", 0x069F063F), ("PIPESRC_A", 0x09FF063F),
                    ("HTOTAL_A", 0x0A9F09FF)]
 
 
@@ -77,10 +77,10 @@ def test_register_names_cover_instances_and_blocks():
 
 
 def test_mode_reads_totals_and_pipe_source():
-    path = _trace([_w(0x60000, 0x0A9F09FF), _w(0x6000C, 0x069F063F), _w(0x6001C, 0x063F09FF)])
+    path = _trace([_w(0x60000, 0x0A9F09FF), _w(0x6000C, 0x069F063F), _w(0x6001C, 0x09FF063F)])
     _, last, _ = T.decode(path)
     assert T.mode(last, "A") == {"hactive": 2560, "htotal": 2720, "vactive": 1600, "vtotal": 1696,
-                                "pipesrc": (1600, 2560)}
+                                "pipesrc": (2560, 1600)}
     assert T.mode(last, "B") is None
 
 
